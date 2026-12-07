@@ -1,8 +1,6 @@
 package com.davy.ui.screens
 
-import android.app.Activity
 import android.net.Uri
-import android.security.KeyChain
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -143,31 +141,11 @@ private fun AccountSettingsContent(
     var username by remember { mutableStateOf(account.username) }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
-    var certificatePath by remember { mutableStateOf(account.certificateFingerprint ?: "") }
-    var showCertificateDialog by remember { mutableStateOf(false) }
-    
+
     // Track if auth fields have changed
-    val authFieldsChanged by remember(username, password, certificatePath) {
+    val authFieldsChanged by remember(username, password) {
         derivedStateOf {
-            username != account.username || 
-            password.isNotBlank() || 
-            certificatePath != (account.certificateFingerprint ?: "")
-        }
-    }
-    
-    // Debounce user input to prevent UI thread blocking on every keystroke
-    val debouncedCertificatePath = rememberDebounced(certificatePath, delayMillis = 500L)
-    
-    
-    // Save certificate changes with debouncing
-    LaunchedEffect(debouncedCertificatePath) {
-        if (debouncedCertificatePath != (account.certificateFingerprint ?: "")) {
-            withContext(Dispatchers.IO) {
-                val updatedAccount = account.copy(
-                    certificateFingerprint = debouncedCertificatePath.ifBlank { null }
-                )
-                onUpdateAccount(updatedAccount, null)
-            }
+            username != account.username || password.isNotBlank()
         }
     }
 
@@ -600,33 +578,6 @@ private fun AccountSettingsContent(
                         }
                     }
                 }
-            }
-        }
-        
-        // Client certificate selection
-        OutlinedCard(
-            modifier = Modifier.fillMaxWidth(),
-            onClick = { showCertificateDialog = true }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(id = com.davy.R.string.client_certificate),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Text(
-                        text = if (certificatePath.isNotBlank()) certificatePath else stringResource(id = com.davy.R.string.none),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
             }
         }
         
@@ -1539,94 +1490,6 @@ private fun AccountSettingsContent(
                     TextButton(onClick = { showRestoreDialog = false }) {
                         Text(stringResource(id = com.davy.R.string.cancel))
                     }
-                }
-            }
-        )
-    }
-    
-    // Certificate selection dialog
-    if (showCertificateDialog) {
-        val dialogContext = LocalContext.current
-        
-        AlertDialog(
-            onDismissRequest = { showCertificateDialog = false },
-            title = { Text(stringResource(id = com.davy.R.string.client_certificate_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(stringResource(id = com.davy.R.string.select_client_certificate_for_auth))
-                    
-                    // Option 1: Choose from Android KeyChain
-                    OutlinedButton(
-                        onClick = {
-                            val activity = dialogContext as Activity
-                            showCertificateDialog = false
-                            KeyChain.choosePrivateKeyAlias(
-                                activity,
-                                { alias ->
-                                    // Update certificate path with selected alias
-                                    if (alias != null) {
-                                        certificatePath = alias
-                                    } else {
-                                        // Show snackbar when no certificate selected (or none installed)
-                                        scope.launch {
-                                            val result = snackbarHostState.showSnackbar(
-                                                message = context.getString(com.davy.R.string.no_certificate_selected),
-                                                actionLabel = context.getString(com.davy.R.string.install_certificate),
-                                                duration = SnackbarDuration.Long
-                                            )
-                                            if (result == SnackbarResult.ActionPerformed) {
-                                                // Open Android certificate installer
-                                                val intent = KeyChain.createInstallIntent()
-                                                if (intent.resolveActivity(context.packageManager) != null) {
-                                                    context.startActivity(intent)
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
-                                null, // keyTypes (null = all types)
-                                null, // issuers (null = all issuers)
-                                null, // host
-                                -1,   // port
-                                certificatePath.ifBlank { null } // alias to preselect
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(id = com.davy.R.string.choose_from_system_certificates))
-                    }
-                    
-                    HorizontalDivider()
-                    
-                    // Option 2: Manual entry
-                    Text(
-                        stringResource(id = com.davy.R.string.enter_certificate_alias_manually),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedTextField(
-                        value = certificatePath,
-                        onValueChange = { certificatePath = it },
-                        singleLine = true,
-                        label = { Text(stringResource(id = com.davy.R.string.certificate_alias)) },
-                        placeholder = { Text(stringResource(id = com.davy.R.string.enter_certificate_alias)) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showCertificateDialog = false }) {
-                    Text(stringResource(id = com.davy.R.string.done))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    certificatePath = ""
-                    showCertificateDialog = false
-                }) {
-                    Text(stringResource(id = com.davy.R.string.remove))
                 }
             }
         )

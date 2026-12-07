@@ -39,7 +39,6 @@ import com.davy.ui.screens.AddressBookListScreen
 import com.davy.ui.screens.CalendarDetailsScreen
 import com.davy.ui.screens.CalendarEventScreen
 import com.davy.ui.screens.CalendarListScreen
-import com.davy.ui.screens.CollectionsScreen
 import com.davy.ui.screens.ContactDetailScreen
 import com.davy.ui.screens.ContactListScreen
 import com.davy.ui.screens.TaskListScreen

@@ -30,6 +30,23 @@ class AddressBookQuery {
         private val GETETAG = element("getetag")
         private val ADDRESS_DATA = element("address-data")
         private val STATUS = Regex("""<(?:[\w.-]+:)?status\s*>\s*HTTP/[\d.]+ (\d+)""")
+        private val ENTITY = Regex("""&(amp|lt|gt|quot|apos|#\d+|#[xX][0-9a-fA-F]+);""")
+
+        // Single pass, so "&amp;lt;" becomes "&lt;" and is not decoded twice.
+        internal fun decodeXmlText(text: String): String = ENTITY.replace(text) { m ->
+            when (val name = m.groupValues[1]) {
+                "amp" -> "&"
+                "lt" -> "<"
+                "gt" -> ">"
+                "quot" -> "\""
+                "apos" -> "'"
+                else -> {
+                    val code = if (name[1] == 'x' || name[1] == 'X') name.substring(2).toIntOrNull(16)
+                    else name.substring(1).toIntOrNull()
+                    if (code != null && Character.isValidCodePoint(code)) String(Character.toChars(code)) else m.value
+                }
+            }
+        }
     }
     
     /**
@@ -197,9 +214,7 @@ class AddressBookQuery {
             val etag = etagRaw?.replace("&quot;", "\"")?.trim('"')
 
             // Extract vCard data (CardDAV prefix varies: c:, card:, CR:)
-            val vcardDataRaw = ADDRESS_DATA.find(responseBlock)?.groupValues?.get(1)?.trim()
-            // Decode HTML entities (&#13; = carriage return)
-            val vcardData = vcardDataRaw?.replace("&#13;", "\r")?.replace("&#10;", "\n")
+            val vcardData = ADDRESS_DATA.find(responseBlock)?.groupValues?.get(1)?.trim()?.let(::decodeXmlText)
 
             // Extract status
             val statusMatch = STATUS.find(responseBlock)

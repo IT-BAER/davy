@@ -1004,6 +1004,42 @@ class AccountDetailViewModel @Inject constructor(
         }
     }
     
+    /** Saves edited subscription settings; a cleared ETag makes the next sync refetch and relabel. */
+    fun updateWebCalSubscription(
+        subscriptionId: Long,
+        displayName: String,
+        url: String,
+        color: Int,
+        refreshIntervalMinutes: Int
+    ) {
+        val accountId = currentAccountId ?: return
+        viewModelScope.launch {
+            try {
+                val subscription = webCalSubscriptionRepository.getById(subscriptionId) ?: return@launch
+                val urlChanged = url != subscription.subscriptionUrl
+                if (urlChanged && webCalSubscriptionRepository.urlExistsForAccount(url, accountId)) {
+                    Timber.tag("AccountDetailViewModel").w("WebCal URL %s already subscribed", url)
+                    _errorMessage.value = "This account already has a subscription for that URL"
+                    return@launch
+                }
+                webCalSubscriptionRepository.update(
+                    subscription.copy(
+                        displayName = displayName,
+                        subscriptionUrl = url,
+                        color = color,
+                        refreshIntervalMinutes = refreshIntervalMinutes,
+                        etag = null,
+                        lastSyncError = if (urlChanged) null else subscription.lastSyncError,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                if (subscription.syncEnabled) syncWebCalSubscriptions()
+            } catch (e: Exception) {
+                Timber.tag("AccountDetailViewModel").e(e, "Failed to update WebCal subscription")
+            }
+        }
+    }
+
     fun deleteWebCalSubscription(subscriptionId: Long) {
         viewModelScope.launch {
             try {

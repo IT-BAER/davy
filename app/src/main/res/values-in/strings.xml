@@ -393,16 +393,6 @@
     <string name="restore_account_from_backup_file">Restore account from backup file</string>
     <string name="permanently_remove_this_account">Permanently remove this account</string>
     <string name="delete_account_data_removal_note">This will remove all calendars, contacts, and tasks associated with this account.</string>
-    <string name="client_certificate">Client certificate</string>
-    <string name="client_certificate_title">Client Certificate</string>
-    <string name="select_client_certificate_for_auth">Select a client certificate for authentication:</string>
-    <string name="choose_from_system_certificates">Choose from System Certificates</string>
-    <string name="enter_certificate_alias_manually">Or enter certificate alias manually:</string>
-    <string name="certificate_alias">Certificate alias</string>
-    <string name="enter_certificate_alias">Enter certificate alias</string>
-    <string name="no_certificate_selected">No certificate selected</string>
-    <string name="install_certificate">Install Certificate</string>
-    <string name="optional_tap_to_select">Optional (tap to select)</string>
     <string name="done">Done</string>
     <string name="create_account_backup_description">Create a backup of your account settings, sync configuration, and collection metadata.</string>
     <string name="select_backup_file_to_restore_account">Select a backup file to restore account settings and configurations.</string>

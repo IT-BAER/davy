@@ -48,9 +48,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.browser.customtabs.CustomTabsIntent
 import android.net.Uri
 import com.davy.R
-import android.app.Activity
 import android.content.Context
-import android.security.KeyChain
 import com.davy.data.remote.AuthenticationManager
 import com.davy.data.remote.AuthenticationResult
 import com.davy.data.remote.caldav.PrincipalDiscovery as CalDAVPrincipalDiscovery
@@ -100,7 +98,6 @@ fun AddAccountScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    var showCertificateDialog by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     
     // Track when Custom Tab was opened for Nextcloud login
@@ -1112,51 +1109,6 @@ fun AddAccountScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                         
-                        // Client Certificate (optional)
-                        OutlinedCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = { showCertificateDialog = true }
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Default.Security,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(20.dp),
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column {
-                                        Text(
-                                            text = stringResource(id = R.string.client_certificate),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
-                                        )
-                                        Text(
-                                            text = if (uiState.certificateAlias.isNotBlank()) {
-                                                uiState.certificateAlias
-                                            } else {
-                                                stringResource(id = R.string.optional_tap_to_select)
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        
                         // Buttons row - Test and Add side by side
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1346,97 +1298,6 @@ fun AddAccountScreen(
         }
     }
     
-    // Certificate selection dialog
-    if (showCertificateDialog) {
-        var tempCertificateAlias by remember { mutableStateOf(uiState.certificateAlias) }
-        
-        AlertDialog(
-            onDismissRequest = { showCertificateDialog = false },
-            title = { Text(stringResource(id = R.string.client_certificate_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(stringResource(id = R.string.select_client_certificate_for_auth))
-                    
-                    // Option 1: Choose from Android KeyChain
-                    OutlinedButton(
-                        onClick = {
-                            val activity = context as Activity
-                            showCertificateDialog = false
-                            KeyChain.choosePrivateKeyAlias(
-                                activity,
-                                { alias ->
-                                    // Update certificate alias with selected alias
-                                    if (alias != null) {
-                                        viewModel.onCertificateAliasChanged(alias)
-                                    } else {
-                                        // Show snackbar when no certificate selected (or none installed)
-                                        scope.launch {
-                                            val result = snackbarHostState.showSnackbar(
-                                                message = context.getString(R.string.no_certificate_selected),
-                                                actionLabel = context.getString(R.string.install_certificate),
-                                                duration = SnackbarDuration.Long
-                                            )
-                                            if (result == SnackbarResult.ActionPerformed) {
-                                                // Open Android certificate installer
-                                                val intent = KeyChain.createInstallIntent()
-                                                if (intent.resolveActivity(context.packageManager) != null) {
-                                                    context.startActivity(intent)
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
-                                null, // keyTypes (null = all types)
-                                null, // issuers (null = all issuers)
-                                null, // host
-                                -1,   // port
-                                uiState.certificateAlias.ifBlank { null } // alias to preselect
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(id = R.string.choose_from_system_certificates))
-                    }
-                    
-                    HorizontalDivider()
-                    
-                    // Option 2: Manual entry
-                    Text(
-                        stringResource(id = R.string.enter_certificate_alias_manually),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedTextField(
-                        value = tempCertificateAlias,
-                        onValueChange = { tempCertificateAlias = it },
-                        singleLine = true,
-                        label = { Text(stringResource(id = R.string.certificate_alias)) },
-                        placeholder = { Text(stringResource(id = R.string.enter_certificate_alias)) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.onCertificateAliasChanged(tempCertificateAlias)
-                    showCertificateDialog = false
-                }) {
-                    Text(stringResource(id = R.string.done))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    viewModel.onCertificateAliasChanged("")
-                    showCertificateDialog = false
-                }) {
-                    Text(stringResource(id = R.string.remove))
-                }
-            }
-        )
-    }
-    
     // Success navigation
     LaunchedEffect(uiState.accountCreated) {
         if (uiState.accountCreated) {
@@ -1595,7 +1456,6 @@ data class AddAccountUiState(
     val serverUrl: String = "",
     val username: String = "",
     val password: String = "",
-    val certificateAlias: String = "",
     val accountNameError: String? = null,
     val serverUrlError: String? = null,
     val usernameError: String? = null,
@@ -1708,13 +1568,7 @@ class AddAccountViewModel @Inject constructor(
             passwordVisible = !_uiState.value.passwordVisible
         )
     }
-    
-    fun onCertificateAliasChanged(alias: String) {
-        _uiState.value = _uiState.value.copy(
-            certificateAlias = alias
-        )
-    }
-    
+
     fun onTestCredentialsClicked() {
         val state = _uiState.value
         
@@ -1854,7 +1708,7 @@ class AddAccountViewModel @Inject constructor(
                     createdAt = System.currentTimeMillis(),
                     lastAuthenticatedAt = System.currentTimeMillis(),
                     authType = AuthType.BASIC,
-                    certificateFingerprint = state.certificateAlias.ifBlank { null }
+                    certificateFingerprint = null
                 )
                 
                 val accountId = accountRepository.insert(account)

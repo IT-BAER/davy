@@ -23,7 +23,13 @@ import com.davy.data.repository.ContactRepository
 import com.davy.domain.model.Contact
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
+import android.provider.ContactsContract
+import androidx.compose.ui.platform.LocalContext
+import timber.log.Timber
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,11 +69,29 @@ fun ContactDetailScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { /* TODO: Edit */ }) {
-                        Icon(
-                            Icons.Default.Edit,
-                            stringResource(R.string.content_description_edit)
-                        )
+                    // Edits happen in the system Contacts app; DAVy uploads the dirty raw contact.
+                    val androidContactId = uiState.contact?.androidContactId
+                    if (androidContactId != null) {
+                        val context = LocalContext.current
+                        IconButton(onClick = {
+                            val intent = Intent(Intent.ACTION_EDIT).apply {
+                                setDataAndType(
+                                    ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, androidContactId),
+                                    ContactsContract.Contacts.CONTENT_ITEM_TYPE
+                                )
+                                putExtra("finishActivityOnSaveCompleted", true)
+                            }
+                            try {
+                                context.startActivity(intent)
+                            } catch (e: ActivityNotFoundException) {
+                                Timber.w(e, "No contacts editor installed")
+                            }
+                        }) {
+                            Icon(
+                                Icons.Default.Edit,
+                                stringResource(R.string.content_description_edit)
+                            )
+                        }
                     }
                     IconButton(onClick = { showDeleteDialog = true }) {
                         Icon(

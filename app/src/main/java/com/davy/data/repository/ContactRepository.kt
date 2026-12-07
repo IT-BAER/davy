@@ -61,6 +61,10 @@ class ContactRepository @Inject constructor(
     suspend fun getByUrl(url: String): Contact? {
         return contactDao.getByUrl(url)?.toDomain()
     }
+
+    suspend fun replaceUrlPrefix(addressBookId: Long, oldPrefix: String, newPrefix: String): Int {
+        return contactDao.replaceUrlPrefix(addressBookId, oldPrefix, newPrefix)
+    }
     
     /**
      * Get contact by UID.

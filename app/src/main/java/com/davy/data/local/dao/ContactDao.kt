@@ -63,7 +63,14 @@ interface ContactDao {
      */
     @Query("SELECT * FROM contacts WHERE contact_url = :url")
     suspend fun getByUrl(url: String): ContactEntity?
-    
+
+    /** Rewrites contact URLs of one address book that start with [oldPrefix]. */
+    @Query(
+        "UPDATE OR IGNORE contacts SET contact_url = :newPrefix || substr(contact_url, length(:oldPrefix) + 1) " +
+            "WHERE address_book_id = :addressBookId AND substr(contact_url, 1, length(:oldPrefix)) = :oldPrefix"
+    )
+    suspend fun replaceUrlPrefix(addressBookId: Long, oldPrefix: String, newPrefix: String): Int
+
     /**
      * Gets contact by UID.
      * 

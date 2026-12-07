@@ -398,9 +398,7 @@ class TaskListViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 Timber.tag(TAG).d("Starting manual sync for %s", taskList.displayName)
-                // TODO: Implement manual sync trigger
-                // This will be connected to the sync worker
-                Timber.tag(TAG).d("Manual sync triggered for %s", taskList.displayName)
+                syncManager.syncNow(taskList.accountId, com.davy.sync.SyncManager.SYNC_TYPE_TASKS)
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Failed to sync %s", taskList.displayName)
             }

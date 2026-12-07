@@ -101,7 +101,7 @@ fun CardDAVTabContent(
                             description = addressBook.description,
                             color = Color(addressBook.color),
                             syncEnabled = addressBook.syncEnabled,
-                            isReadOnly = false, // TODO: Add read-only detection
+                            isReadOnly = addressBook.isReadOnly(),
                             onSyncToggle = { enabled ->
                                 viewModel.toggleSync(addressBook, enabled)
                             },

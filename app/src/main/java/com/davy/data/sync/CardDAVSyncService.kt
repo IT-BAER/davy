@@ -35,6 +35,8 @@ import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
+private val UNDECODED_ENTITY = Regex("""&(amp|lt|gt|quot|apos|#\d+);""")
+
 /**
  * Service for syncing contacts using CardDAV protocol.
  */
@@ -235,9 +237,17 @@ class CardDAVSyncService @Inject constructor(
         var contactsDeleted = 0
         
         try {
+            ContactPut.legacyUrlRepair(addressBook.url)?.let { (oldPrefix, newPrefix) ->
+                val repaired = contactRepository.replaceUrlPrefix(addressBook.id, oldPrefix, newPrefix)
+                if (repaired > 0) Timber.d("  Repaired $repaired contact URLs with a doubled folder")
+            }
+
             var serverCtag: String? = null
             var hasLocalContacts = false
             var hasChanged = false
+            val prefs = context.getSharedPreferences("sync_config_${account.id}", Context.MODE_PRIVATE)
+            val entityRepairKey = "entity_repair_done_${addressBook.id}"
+            var entityRepairPending = false
             if (!pushOnly) {
                 // Step 1: Fetch server ctag to check if anything changed
                 serverCtag = fetchServerCtag(addressBook.url, account.username, password, account.accountName, account.id)
@@ -283,6 +293,26 @@ class CardDAVSyncService @Inject constructor(
                     Timber.d("  ⚠️ Count mismatch: server has ${serverListing.size}, local has ${localContacts.size}")
                     hasChanged = true
                 }
+                // Contacts stored before XML entities were decoded still hold "&amp;" and the like;
+                // a blank ETag makes the next download rewrite them. Runs once per address book,
+                // because decoded text can legitimately contain an entity, and never touches
+                // contacts with an unsent local edit (the download would overwrite it).
+                if (!prefs.getBoolean(entityRepairKey, false)) {
+                    val candidates = localContacts.filter { c ->
+                        listOf(c.displayName, c.organization, c.note).any { it != null && UNDECODED_ENTITY.containsMatchIn(it) }
+                    }
+                    val dirty = if (candidates.isEmpty()) emptySet() else dirtyRawContactIds(account, addressBook).toSet()
+                    val undecoded = candidates.filter { it.androidRawContactId !in dirty }
+                    val coversAll = undecoded.size == candidates.size
+                    if (undecoded.isNotEmpty()) {
+                        Timber.d("  Re-downloading ${undecoded.size} contacts with undecoded XML entities")
+                        undecoded.forEach { contactRepository.updateEtag(it.id, "") }
+                        hasChanged = true
+                        entityRepairPending = coversAll
+                    } else if (coversAll) {
+                        prefs.edit().putBoolean(entityRepairKey, true).apply()
+                    }
+                }
             }
             
             // Step 4: Download contacts only when not in push-only mode
@@ -292,7 +322,8 @@ class CardDAVSyncService @Inject constructor(
                     Timber.d("  Downloading contacts (ctag changed: $hasChanged, no local: ${!hasLocalContacts})...")
                     contactsDownloaded = downloadContacts(account, addressBook, password)
                     Timber.d("  Downloaded $contactsDownloaded contacts")
-                    
+                    if (entityRepairPending) prefs.edit().putBoolean(entityRepairKey, true).apply()
+
                     // Step 4.5: Apply pending group memberships after download
                     Timber.d("  Applying pending group memberships...")
                     groupStrategy.postProcess(addressBook.id)
@@ -711,6 +742,15 @@ class CardDAVSyncService @Inject constructor(
         }
     }
     
+    private fun dirtyRawContactIds(account: Account, addressBook: AddressBook): List<Long> {
+        val addressBookAccount = androidAccountManager.getAddressBookAccounts(account.accountName)
+            .firstOrNull { androidAccountManager.getAddressBookId(it) == addressBook.id } ?: return emptyList()
+        return contactContentProviderAdapter.getDirtyRawContactIds(
+            addressBookAccount.name,
+            AndroidAccountManager.ACCOUNT_TYPE_ADDRESS_BOOK
+        )
+    }
+
     private suspend fun uploadDirtyContacts(account: Account, addressBook: AddressBook, password: String): Int = withContext(Dispatchers.IO) {
         var count = 0
         try {

@@ -2268,9 +2268,6 @@ private fun CalendarCard(
                             }
                         }
                     }
-                    
-                    // TODO: Add "Tasks" tag when calendar supports VTODO (requires supportedComponents from server)
-                    // TODO: Fetch privWriteContent from CalDAV PROPFIND to accurately determine read-only status
                 }
                 
                 Spacer(modifier = Modifier.height(4.dp))
@@ -3618,10 +3615,11 @@ fun WebCalTabContent(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var editingWebCal by remember { mutableStateOf<WebCalSubscription?>(null) }
     val canScroll by remember(listState) {
         derivedStateOf { listState.canScrollForward || listState.canScrollBackward }
     }
-    
+
     // Pull-to-refresh functionality
     var isRefreshing by remember { mutableStateOf(false) }
     val pullRefreshState = rememberPullRefreshState(
@@ -3747,7 +3745,7 @@ fun WebCalTabContent(
                         if (isBatchMode) {
                             viewModel.toggleWebCalSelection(subscription.id)
                         } else {
-                            /* TODO: Open subscription settings */
+                            editingWebCal = subscription
                         }
                     },
                     onLongPress = onWebCalLongPress,
@@ -3775,6 +3773,163 @@ fun WebCalTabContent(
                 viewModel.addWebCalSubscription(url, displayName)
                 onShowAddWebCalDialog(false)
             }
+        )
+    }
+
+    editingWebCal?.let { subscription ->
+        WebCalSettingsDialog(
+            subscription = subscription,
+            onDismiss = { editingWebCal = null },
+            onSave = { name, url, color, interval ->
+                viewModel.updateWebCalSubscription(subscription.id, name, url, color, interval)
+                editingWebCal = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun WebCalSettingsDialog(
+    subscription: WebCalSubscription,
+    onDismiss: () -> Unit,
+    onSave: (name: String, url: String, color: Int, refreshIntervalMinutes: Int) -> Unit
+) {
+    val context = LocalContext.current
+    var name by remember { mutableStateOf(subscription.displayName) }
+    var url by remember { mutableStateOf(subscription.subscriptionUrl) }
+    var color by remember { mutableStateOf(subscription.color) }
+    var interval by remember { mutableStateOf(subscription.refreshIntervalMinutes) }
+    var nameError by remember { mutableStateOf<String?>(null) }
+    var urlError by remember { mutableStateOf<String?>(null) }
+    var showColorPicker by remember { mutableStateOf(false) }
+    var showIntervalPicker by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Public, contentDescription = null) },
+        title = { Text(subscription.displayName) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it; nameError = null },
+                    label = { Text(stringResource(id = R.string.display_name)) },
+                    singleLine = true,
+                    isError = nameError != null,
+                    supportingText = nameError?.let { { Text(it) } },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it; urlError = null },
+                    label = { Text(stringResource(id = R.string.webcal_url)) },
+                    singleLine = true,
+                    isError = urlError != null,
+                    supportingText = urlError?.let { { Text(it) } },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedCard(modifier = Modifier.fillMaxWidth(), onClick = { showIntervalPicker = true }) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stringResource(id = R.string.sync_interval), style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                syncIntervalLabel(interval),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(Icons.Default.Event, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                OutlinedCard(modifier = Modifier.fillMaxWidth(), onClick = { showColorPicker = true }) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stringResource(id = R.string.calendar_color), style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                stringResource(id = R.string.tap_to_choose_color),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .background(Color(color), CircleShape)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val trimmedUrl = url.trim()
+                when {
+                    name.isBlank() -> nameError = context.getString(R.string.display_name_required)
+                    trimmedUrl.isBlank() -> urlError = context.getString(R.string.url_required)
+                    listOf("webcal://", "webcals://", "http://", "https://").none { trimmedUrl.startsWith(it) } ->
+                        urlError = context.getString(R.string.invalid_webcal_url)
+                    else -> onSave(name.trim(), trimmedUrl, color, interval)
+                }
+            }) {
+                Text(stringResource(id = R.string.save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(id = R.string.cancel))
+            }
+        }
+    )
+
+    if (showIntervalPicker) {
+        AlertDialog(
+            onDismissRequest = { showIntervalPicker = false },
+            title = { Text(stringResource(id = R.string.sync_interval)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(15, 30, 60, 240, 1440).forEach { minutes ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { interval = minutes; showIntervalPicker = false }
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = interval == minutes,
+                                onClick = { interval = minutes; showIntervalPicker = false }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(syncIntervalLabel(minutes))
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showIntervalPicker = false }) {
+                    Text(stringResource(id = R.string.close))
+                }
+            }
+        )
+    }
+
+    if (showColorPicker) {
+        ColorPickerDialog(
+            currentColor = Color(color),
+            onColorSelected = { color = it.toArgb() },
+            onDismiss = { showColorPicker = false }
         )
     }
 }
@@ -3971,7 +4126,6 @@ fun AccountSettingsDialog(
     var username by remember { mutableStateOf(account.username) }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
-    var certificatePath by remember { mutableStateOf(account.certificateFingerprint ?: "") }
     
     // Sync interval options (in minutes, -1 = manual)
     val syncIntervalOptions = listOf(
@@ -4049,37 +4203,6 @@ fun AccountSettingsDialog(
                         }
                     }
                 )
-                
-                // Client certificate selection
-                OutlinedCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        // TODO: Implement KeyChain certificate selection
-                        // android.security.KeyChain.choosePrivateKeyAlias() would be called here
-                    }
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(id = R.string.client_certificate),
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            Text(
-                                text = if (certificatePath.isNotBlank()) certificatePath else stringResource(id = R.string.none),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    }
-                }
-                
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 
                 // Account Info Section
@@ -4282,10 +4405,7 @@ fun AccountSettingsDialog(
                 }
                 
                 // Update account with new authentication details if changed
-                val updatedAccount = account.copy(
-                    username = username,
-                    certificateFingerprint = certificatePath.ifBlank { null }
-                )
+                val updatedAccount = account.copy(username = username)
                 
                 // Pass password only if it was changed (not empty)
                 val newPassword = password.ifBlank { null }

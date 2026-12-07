@@ -395,16 +395,6 @@
     <string name="delete_account_data_removal_note">Dadurch werden alle mit diesem Konto verbundenen Kalender, Kontakte und Aufgaben entfernt.</string>
 
     <!-- Zertifikatsdialog (neu) -->
-    <string name="client_certificate">Client-Zertifikat</string>
-    <string name="client_certificate_title">Client-Zertifikat</string>
-    <string name="select_client_certificate_for_auth">Wähle ein Client-Zertifikat zur Authentifizierung aus:</string>
-    <string name="choose_from_system_certificates">Aus Systemzertifikaten auswählen</string>
-    <string name="enter_certificate_alias_manually">Oder Zertifikatsalias manuell eingeben:</string>
-    <string name="certificate_alias">Zertifikatsalias</string>
-    <string name="enter_certificate_alias">Zertifikatsalias eingeben</string>
-    <string name="no_certificate_selected">Kein Zertifikat ausgewählt</string>
-    <string name="install_certificate">Zertifikat installieren</string>
-    <string name="optional_tap_to_select">Optional (zum Auswählen tippen)</string>
     <string name="done">Fertig</string>
 
     <!-- Backup/Wiederherstellung Beschreibungen (neu) -->

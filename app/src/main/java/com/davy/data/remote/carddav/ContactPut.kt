@@ -172,14 +172,25 @@ object ContactPut {
         if (!href.startsWith("/")) {
             return "${addressBookUrl.trimEnd('/')}/$href"
         }
-        // Nextcloud keeps its original join because local contacts are keyed by the URL it built.
-        val baseUrl = if ("/remote.php" in addressBookUrl) {
-            addressBookUrl.substringBefore("/remote.php")
-        } else {
-            val pathStart = addressBookUrl.indexOf('/', addressBookUrl.indexOf("://") + 3)
-            if (pathStart < 0) addressBookUrl else addressBookUrl.substring(0, pathStart)
-        }
-        return "$baseUrl$href"
+        return "${origin(addressBookUrl)}$href"
+    }
+
+    /**
+     * Older versions joined Nextcloud hrefs onto everything before "/remote.php", which doubled
+     * the folder of a subfolder install. Returns (stored prefix, correct prefix), or null if no
+     * stored URL can be affected.
+     */
+    fun legacyUrlRepair(addressBookUrl: String): Pair<String, String>? {
+        if ("/remote.php" !in addressBookUrl) return null
+        val base = addressBookUrl.substringBefore("/remote.php")
+        val folder = base.removePrefix(origin(addressBookUrl))
+        if (folder.isEmpty()) return null
+        return "$base$folder/remote.php/" to "$base/remote.php/"
+    }
+
+    private fun origin(url: String): String {
+        val pathStart = url.indexOf('/', url.indexOf("://") + 3)
+        return if (pathStart < 0) url else url.substring(0, pathStart)
     }
 
     /**

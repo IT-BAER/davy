@@ -177,12 +177,6 @@ object DebugLogger {
                         Log.e(tag, message)
                     }
                 }
-                
-                // TODO: Send ERROR level to crash reporting (Firebase Crashlytics, Sentry, etc.)
-                if (priority == Log.ERROR && t != null) {
-                    // Example: FirebaseCrashlytics.getInstance().recordException(t)
-                    // Example: Sentry.captureException(t)
-                }
             }
             // VERBOSE, DEBUG, and INFO are silently discarded
         }
