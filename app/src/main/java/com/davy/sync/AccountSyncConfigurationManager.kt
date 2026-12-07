@@ -3,6 +3,7 @@ package com.davy.sync
 import android.content.Context
 import com.davy.data.repository.AccountRepository
 import com.davy.domain.model.SyncConfiguration
+import com.davy.files.PinSyncWorker
 import dagger.hilt.android.qualifiers.ApplicationContext
 import timber.log.Timber
 import javax.inject.Inject
@@ -179,6 +180,24 @@ class AccountSyncConfigurationManager @Inject constructor(
         
         if (!globalAutoSyncEnabled) {
             Timber.d("Global auto-sync disabled, canceling all service-specific syncs")
+            syncManager.cancelServiceSync(accountId, SyncManager.SYNC_TYPE_CALENDAR)
+            syncManager.cancelServiceSync(accountId, SyncManager.SYNC_TYPE_CONTACTS)
+            syncManager.cancelServiceSync(accountId, "webcal")
+            PinSyncWorker.cancel(context, accountId)
+            return
+        }
+
+        val account = accountRepository.getById(accountId)
+        val intervals = listOf("calendar_sync_interval", "contact_sync_interval", "webcal_sync_interval").map { prefs.getInt(it, 60) }
+        // Pinned files follow the account's shortest interval; the pin Wi-Fi switch applies to this job only (D10).
+        val filesInterval = intervals.filter { it > 0 }.minOrNull()
+        if (account?.filesEnabled == true && filesInterval != null) {
+            PinSyncWorker.schedule(context, accountId, filesInterval, globalWifiOnly || account.filesPinsWifiOnly, keepTimer = preserve)
+        } else {
+            PinSyncWorker.cancel(context, accountId)
+        }
+        if (account != null && !account.hasSyncEnabled()) {
+            Timber.d("Account $accountId has no calendar, contacts or tasks: no DAV sync jobs")
             syncManager.cancelServiceSync(accountId, SyncManager.SYNC_TYPE_CALENDAR)
             syncManager.cancelServiceSync(accountId, SyncManager.SYNC_TYPE_CONTACTS)
             syncManager.cancelServiceSync(accountId, "webcal")

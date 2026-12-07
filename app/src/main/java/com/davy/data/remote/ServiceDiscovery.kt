@@ -14,6 +14,7 @@ import timber.log.Timber
 import java.io.StringReader
 import java.util.Base64
 import javax.inject.Inject
+import com.davy.data.remote.tls.findUntrustedCertificate
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.xpath.XPathConstants
 import javax.xml.xpath.XPathFactory
@@ -228,6 +229,8 @@ class ServiceDiscovery @Inject constructor(
                 }
             }
         } catch (e: Exception) {
+            // A rejected certificate is the answer for the whole server, not one candidate path.
+            e.findUntrustedCertificate()?.let { throw it }
             null // Discovery failed, will try alternatives
         }
     }
@@ -302,6 +305,8 @@ class ServiceDiscovery @Inject constructor(
                 }
             }
         } catch (e: Exception) {
+            // A rejected certificate is the answer for the whole server, not one candidate path.
+            e.findUntrustedCertificate()?.let { throw it }
             Timber.w(e, "Failed to validate endpoint: %s", endpointUrl)
             null
         }
@@ -378,6 +383,8 @@ class ServiceDiscovery @Inject constructor(
             val principal = xpath.evaluate("//*[local-name()='current-user-principal']", document, XPathConstants.NODE)
             principal != null
         } catch (e: Exception) {
+            // A rejected certificate is the answer for the whole server, not one candidate path.
+            e.findUntrustedCertificate()?.let { throw it }
             false
         }
     }

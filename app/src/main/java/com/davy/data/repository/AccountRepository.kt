@@ -152,10 +152,13 @@ class AccountRepository @Inject constructor(
             lastAuthenticatedAt = lastAuthenticatedAt,
             authType = AuthType.valueOf(authType),
             certificateFingerprint = certificateFingerprint,
-            notes = notes
+            notes = notes,
+            filesEnabled = filesEnabled,
+            filesUrl = filesUrl,
+            filesPinsWifiOnly = filesPinsWifiOnly
         )
     }
-    
+
     /**
      * Convert Account domain model to AccountEntity.
      */
@@ -174,7 +177,10 @@ class AccountRepository @Inject constructor(
             lastAuthenticatedAt = lastAuthenticatedAt,
             authType = authType.name,
             certificateFingerprint = certificateFingerprint,
-            notes = notes
+            notes = notes,
+            filesEnabled = filesEnabled,
+            filesUrl = filesUrl,
+            filesPinsWifiOnly = filesPinsWifiOnly
         )
     }
 }

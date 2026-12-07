@@ -1,0 +1,124 @@
+package com.davy.data.remote.tls
+
+import okhttp3.OkHttpClient
+import okhttp3.internal.tls.OkHostnameVerifier
+import java.net.Socket
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509ExtendedTrustManager
+import javax.net.ssl.X509TrustManager
+
+/** Fingerprints (see [sha256Fingerprint]) the user accepted for a host. */
+fun interface PinLookup {
+    fun pinsForHost(host: String): Set<String>
+}
+
+/**
+ * A server certificate the platform does not trust and no stored pin covers.
+ * [previousFingerprint] is set when the host has a pin for a different certificate.
+ */
+class UntrustedCertificateException(
+    val host: String,
+    val certificate: X509Certificate,
+    val fingerprint: String,
+    val previousFingerprint: String?,
+    cause: Throwable?
+) : CertificateException("Untrusted certificate for $host: $fingerprint", cause)
+
+/** Walks the cause chain of a failed request for a TOFU rejection. */
+fun Throwable.findUntrustedCertificate(): UntrustedCertificateException? {
+    var t: Throwable? = this
+    while (t != null) {
+        if (t is UntrustedCertificateException) return t
+        t = t.cause
+    }
+    return null
+}
+
+/** SHA-256 of the DER certificate, upper-case hex with colons. */
+fun sha256Fingerprint(cert: X509Certificate): String =
+    MessageDigest.getInstance("SHA-256").digest(cert.encoded).joinToString(":") { "%02X".format(it) }
+
+/**
+ * Trust on first use for self-signed servers. The platform trust manager decides first, so
+ * CA-valid servers behave exactly as without this class. Only when the platform rejects a
+ * chain is the leaf fingerprint compared with the pins of the connected host.
+ */
+object TofuTls {
+
+    fun install(
+        builder: OkHttpClient.Builder,
+        pins: PinLookup,
+        platform: X509TrustManager = platformTrustManager()
+    ): OkHttpClient.Builder {
+        val trustManager = TofuTrustManager(platform, pins)
+        val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustManager), null) }
+        return builder
+            .sslSocketFactory(context.socketFactory, trustManager)
+            .hostnameVerifier(PinnedHostnameVerifier(pins))
+    }
+
+    fun platformTrustManager(): X509TrustManager {
+        val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        factory.init(null as KeyStore?)
+        return factory.trustManagers.filterIsInstance<X509TrustManager>().first()
+    }
+}
+
+private class TofuTrustManager(
+    private val platform: X509TrustManager,
+    private val pins: PinLookup
+) : X509ExtendedTrustManager() {
+
+    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, socket: Socket?) =
+        check(chain, authType, (socket as? SSLSocket)?.handshakeSession?.peerHost)
+
+    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, engine: SSLEngine?) =
+        check(chain, authType, engine?.peerHost)
+
+    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) =
+        check(chain, authType, null)
+
+    private fun check(chain: Array<X509Certificate>, authType: String, host: String?) {
+        try {
+            platform.checkServerTrusted(chain, authType)
+        } catch (e: CertificateException) {
+            val leaf = chain.firstOrNull() ?: throw e
+            val fingerprint = sha256Fingerprint(leaf)
+            val hostPins = host?.let { pins.pinsForHost(it) }.orEmpty()
+            if (fingerprint in hostPins) return
+            throw UntrustedCertificateException(host ?: "", leaf, fingerprint, hostPins.firstOrNull(), e)
+        }
+    }
+
+    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String, socket: Socket?) =
+        platform.checkClientTrusted(chain, authType)
+
+    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String, engine: SSLEngine?) =
+        platform.checkClientTrusted(chain, authType)
+
+    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) =
+        platform.checkClientTrusted(chain, authType)
+
+    override fun getAcceptedIssuers(): Array<X509Certificate> = platform.acceptedIssuers
+}
+
+/**
+ * Standard hostname check, except for a certificate the user pinned for this host:
+ * self-signed NAS certificates often name another host or only an IP address.
+ */
+private class PinnedHostnameVerifier(private val pins: PinLookup) : HostnameVerifier {
+    override fun verify(hostname: String, session: SSLSession): Boolean {
+        if (OkHostnameVerifier.verify(hostname, session)) return true
+        val leaf = session.peerCertificates.firstOrNull() as? X509Certificate ?: return false
+        return sha256Fingerprint(leaf) in pins.pinsForHost(hostname)
+    }
+}

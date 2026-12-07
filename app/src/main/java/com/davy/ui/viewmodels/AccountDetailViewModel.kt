@@ -1,5 +1,10 @@
 package com.davy.ui.viewmodels
 
+import com.davy.data.remote.tls.findUntrustedCertificate
+import com.davy.data.remote.webdav.DavAuth
+import com.davy.data.remote.webdav.FilesDiscovery
+import com.davy.data.remote.webdav.FilesUrlException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -52,6 +57,19 @@ import kotlin.time.Duration.Companion.minutes
 
 private const val DEMO_SERVER_URL = "https://demo.local"
 
+/** Outcome of [AccountDetailViewModel.checkServerCertificate] when no trust dialog is needed. */
+sealed interface CertificateCheckResult {
+    data object Trusted : CertificateCheckResult
+    data class Failed(val reason: String) : CertificateCheckResult
+}
+
+/** State of the Files switch in account settings. [NeedsUrl.reason] is null before the first try. */
+sealed interface FilesSetupState {
+    data object Idle : FilesSetupState
+    data object Checking : FilesSetupState
+    data class NeedsUrl(val reason: FilesUrlException.Reason?) : FilesSetupState
+}
+
 @HiltViewModel
 class AccountDetailViewModel @Inject constructor(
     private val accountRepository: AccountRepository,
@@ -79,8 +97,144 @@ class AccountDetailViewModel @Inject constructor(
     private val listBackupsUseCase: com.davy.domain.usecase.ListBackupsUseCase,
     private val authenticationManager: com.davy.data.remote.AuthenticationManager,
     private val nextcloudLoginFlow: NextcloudLoginFlowV2,
+    private val httpClient: okhttp3.OkHttpClient,
+    private val filesDiscovery: FilesDiscovery,
     @Suppress("UNUSED_PARAMETER") savedStateHandle: SavedStateHandle
 ) : ViewModel() {
+
+    private val _certificatePrompt = MutableStateFlow<com.davy.ui.components.CertificatePrompt?>(null)
+    /** Certificate the server presents and DAVy does not trust yet; shown as a trust dialog. */
+    val certificatePrompt: StateFlow<com.davy.ui.components.CertificatePrompt?> = _certificatePrompt.asStateFlow()
+    private val _certificateCheck = MutableStateFlow<CertificateCheckResult?>(null)
+    val certificateCheck: StateFlow<CertificateCheckResult?> = _certificateCheck.asStateFlow()
+
+    /** Connects to the account's hosts; a rejected certificate opens the trust dialog. */
+    fun checkServerCertificate() {
+        val account = _account.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                listOfNotNull(account.serverUrl, account.filesUrl).distinct().forEach { url ->
+                    httpClient.newCall(okhttp3.Request.Builder().url(url).head().build()).execute().close()
+                }
+                _certificateCheck.value = CertificateCheckResult.Trusted
+            } catch (e: java.io.IOException) {
+                val untrusted = e.findUntrustedCertificate()
+                if (untrusted != null) {
+                    _certificatePrompt.value = com.davy.ui.components.CertificatePrompt.from(untrusted)
+                } else {
+                    _certificateCheck.value = CertificateCheckResult.Failed(e.message ?: e.javaClass.simpleName)
+                }
+            } catch (e: IllegalArgumentException) {
+                _certificateCheck.value = CertificateCheckResult.Failed(e.message ?: "")
+            }
+        }
+    }
+
+    fun trustServerCertificate() {
+        val prompt = _certificatePrompt.value ?: return
+        val account = _account.value ?: return
+        _certificatePrompt.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = account.copy(certificateFingerprint = prompt.fingerprint)
+            accountRepository.update(updated)
+            _account.value = updated
+            syncManager.syncNow(account.id)
+        }
+    }
+
+    fun rejectServerCertificate() {
+        _certificatePrompt.value = null
+    }
+
+    fun removeCertificatePin() {
+        val account = _account.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = account.copy(certificateFingerprint = null)
+            accountRepository.update(updated)
+            _account.value = updated
+        }
+    }
+
+    fun clearCertificateCheck() {
+        _certificateCheck.value = null
+    }
+
+    private val _filesSetup = MutableStateFlow<FilesSetupState>(FilesSetupState.Idle)
+    val filesSetup: StateFlow<FilesSetupState> = _filesSetup.asStateFlow()
+
+    /** Files switch (R2, R3): on runs Nextcloud discovery, and asks for a URL when it finds none. */
+    fun setFilesEnabled(enabled: Boolean) {
+        val account = _account.value ?: return
+        if (!enabled || account.filesUrl != null) {
+            _filesSetup.value = FilesSetupState.Idle
+            viewModelScope.launch(Dispatchers.IO) { saveAccount(account.copy(filesEnabled = enabled)) }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _filesSetup.value = FilesSetupState.Checking
+            val password = credentialStore.getPassword(account.id)
+            if (password == null) {
+                _filesSetup.value = FilesSetupState.NeedsUrl(FilesUrlException.Reason.UNAUTHORIZED)
+                return@launch
+            }
+            try {
+                val url = filesDiscovery.discoverNextcloud(account.serverUrl, DavAuth(account.username, password))
+                if (url != null) {
+                    saveAccount(account.copy(filesEnabled = true, filesUrl = url.toString()))
+                    _filesSetup.value = FilesSetupState.Idle
+                } else {
+                    _filesSetup.value = FilesSetupState.NeedsUrl(null)
+                }
+            } catch (e: Exception) {
+                showUntrustedOr(e) { _filesSetup.value = FilesSetupState.NeedsUrl(null) }
+            }
+        }
+    }
+
+    fun requestFilesUrl() {
+        _filesSetup.value = FilesSetupState.NeedsUrl(null)
+    }
+
+    /** Validates [input] as a WebDAV collection and stores it as the files root. */
+    fun saveFilesUrl(input: String) {
+        val account = _account.value ?: return
+        val text = input.trim()
+        val url = (if (text.startsWith("http://") || text.startsWith("https://")) text else "https://$text").toHttpUrlOrNull()
+        if (url == null) {
+            _filesSetup.value = FilesSetupState.NeedsUrl(FilesUrlException.Reason.NOT_FOUND)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _filesSetup.value = FilesSetupState.Checking
+            try {
+                val password = credentialStore.getPassword(account.id)
+                    ?: throw FilesUrlException(FilesUrlException.Reason.UNAUTHORIZED)
+                val filesUrl = filesDiscovery.validate(url, DavAuth(account.username, password))
+                saveAccount(account.copy(filesEnabled = true, filesUrl = filesUrl.toString()))
+                _filesSetup.value = FilesSetupState.Idle
+            } catch (e: FilesUrlException) {
+                _filesSetup.value = FilesSetupState.NeedsUrl(e.reason)
+            } catch (e: Exception) {
+                showUntrustedOr(e) { _filesSetup.value = FilesSetupState.NeedsUrl(FilesUrlException.Reason.CONNECTION) }
+            }
+        }
+    }
+
+    private inline fun showUntrustedOr(e: Exception, otherwise: () -> Unit) {
+        val untrusted = e.findUntrustedCertificate()
+        if (untrusted != null) {
+            _filesSetup.value = FilesSetupState.Idle
+            _certificatePrompt.value = com.davy.ui.components.CertificatePrompt.from(untrusted)
+        } else {
+            Timber.w(e, "Files setup failed")
+            otherwise()
+        }
+    }
+
+    private suspend fun saveAccount(updated: Account) {
+        accountRepository.update(updated)
+        _account.value = updated
+    }
 
     // PERFORMANCE: Internal individual StateFlows for flexibility
     private val _account = MutableStateFlow<Account?>(null)
@@ -801,9 +955,7 @@ class AccountDetailViewModel @Inject constructor(
                             .header("Content-Type", "application/xml; charset=utf-8")
                             .build()
 
-                        // Use a short-lived client for this call (CardDAV client not wired here)
-                        val client = OkHttpClient()
-                        client.newCall(request).execute().use { response ->
+                        httpClient.newCall(request).execute().use { response ->
 
                         if (!response.isSuccessful) {
                             val errorMsg = when (response.code) {

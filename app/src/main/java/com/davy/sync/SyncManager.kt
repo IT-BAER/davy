@@ -310,6 +310,7 @@ class SyncManager @Inject constructor(
         cancelServiceSync(accountId, SYNC_TYPE_CALENDAR)
         cancelServiceSync(accountId, SYNC_TYPE_CONTACTS)
         cancelServiceSync(accountId, "webcal")
+        com.davy.files.PinSyncWorker.cancel(context, accountId)
     }
     
     /**
@@ -430,6 +431,7 @@ class SyncManager @Inject constructor(
             ExistingWorkPolicy.REPLACE,
             syncRequest
         )
+        if (syncType == SYNC_TYPE_ALL) com.davy.files.PinSyncWorker.runNow(context, accountId)
         Timber.d("✓ Sync work enqueued successfully")
         Timber.d("========================================")
     }
@@ -460,6 +462,7 @@ class SyncManager @Inject constructor(
             ExistingWorkPolicy.REPLACE,
             syncRequest
         )
+        com.davy.files.PinSyncWorker.runNow(context, null)
     }
     
     /**

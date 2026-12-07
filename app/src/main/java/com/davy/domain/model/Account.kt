@@ -36,7 +36,10 @@ data class Account(
     val lastAuthenticatedAt: Long?,
     val authType: AuthType,
     val certificateFingerprint: String?,
-    val notes: String? = null  // User notes/comments for this account
+    val notes: String? = null,  // User notes/comments for this account
+    val filesEnabled: Boolean = false,
+    val filesUrl: String? = null,
+    val filesPinsWifiOnly: Boolean = false
 ) {
     /**
      * Get display name or fallback to username

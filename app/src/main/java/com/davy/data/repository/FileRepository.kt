@@ -1,0 +1,766 @@
+package com.davy.data.repository
+
+import com.davy.data.local.CredentialStore
+import com.davy.data.local.dao.FileDao
+import com.davy.data.local.entity.FileEntryEntity
+import com.davy.data.local.entity.FileLocalEntity
+import com.davy.data.local.entity.FilePinEntity
+import com.davy.data.remote.webdav.ChunkedUploader
+import com.davy.data.remote.webdav.DavAuth
+import com.davy.data.remote.webdav.DavHttpException
+import com.davy.data.remote.webdav.DavPaths
+import com.davy.data.remote.webdav.DavResource
+import com.davy.data.remote.webdav.PreconditionFailedException
+import com.davy.data.remote.webdav.WebDavFileClient
+import com.davy.domain.model.Account
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.net.URLConnection
+import java.time.Clock
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+
+/** An account with file access turned on, with what the WebDAV calls need. */
+data class FilesAccount(val id: Long, val name: String, val filesUrl: HttpUrl, val auth: DavAuth) {
+    /** Nextcloud DAV root and user id, or null for other servers. */
+    val nextcloud: Pair<HttpUrl, String>? get() = DavPaths.nextcloudDavRoot(filesUrl)
+}
+
+interface FilesAccountSource {
+    suspend fun get(accountId: Long): FilesAccount?
+    suspend fun all(): List<FilesAccount>
+}
+
+class AccountFilesSource @Inject constructor(
+    private val accountRepository: AccountRepository,
+    private val credentialStore: CredentialStore
+) : FilesAccountSource {
+    override suspend fun get(accountId: Long) = accountRepository.getById(accountId)?.toFilesAccount()
+    override suspend fun all() = accountRepository.getAll().mapNotNull { it.toFilesAccount() }
+
+    private fun Account.toFilesAccount(): FilesAccount? {
+        if (!filesEnabled) return null
+        val url = filesUrl?.toHttpUrlOrNull() ?: return null
+        val password = credentialStore.getPassword(id) ?: return null
+        return FilesAccount(id, getDisplayNameOrUsername(), url, DavAuth(username, password))
+    }
+}
+
+/** [cache] may be cleared by the system; [pins] and [uploads] hold data that must survive. */
+class FileCacheDirs(val cache: File, val pins: File, val uploads: File)
+
+/** One range read: the bytes on 206, or the whole file kept in the cache when the server sent 200. */
+sealed interface RangeRead {
+    class Bytes(val bytes: ByteArray) : RangeRead
+    class Full(val file: File) : RangeRead
+}
+
+/** Cached children of a folder. [needsRefresh] is false while a failed refresh is younger than 60 s. */
+data class FileListing(val children: List<FileEntryEntity>, val needsRefresh: Boolean, val lastError: String?)
+
+/** Where an upload landed. [conflict] is true when the server copy had changed and [path] is the conflict copy. */
+data class UploadResult(val path: String, val etag: String?, val conflict: Boolean)
+
+class NameClashException(val name: String) : IOException("\"$name\" already exists")
+
+/** One pin refresh: files fetched, local copies dropped because the server removed them, and unsent edits. */
+data class PinSyncResult(val downloaded: Int, val removed: Int, val dirty: List<FileLocalEntity>)
+
+/**
+ * WebDAV files of one or more accounts, with a Room listing cache and local copies.
+ * Paths are decoded, relative to the account's files URL, without leading or trailing slash;
+ * the root is "". No Room transaction spans a network call.
+ */
+class FileRepository(
+    private val fileDao: FileDao,
+    private val accounts: FilesAccountSource,
+    private val client: WebDavFileClient,
+    private val dirs: FileCacheDirs,
+    private val clock: Clock = Clock.systemDefaultZone(),
+    private val chunkThreshold: Long = CHUNK_THRESHOLD,
+    private val chunkSize: Long = ChunkedUploader.DEFAULT_CHUNK_SIZE,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val cacheLimit: () -> Long = { DEFAULT_CACHE_LIMIT }
+) {
+    private class Failure(val at: Long, val message: String?)
+
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<List<FileEntryEntity>>>()
+    private val refreshFailures = ConcurrentHashMap<String, Failure>()
+    private val revalidated = ConcurrentHashMap<String, Long>()
+
+    /** ETags our own uploads replaced, per path, and the ETag they led to. Process lifetime only. */
+    private class OwnUploads(val replaced: MutableSet<String>, var latest: String)
+    private val ownUploads = ConcurrentHashMap<String, OwnUploads>()
+
+    /** Search support per account, with the files URL it was measured for. */
+    private val searchSupport = ConcurrentHashMap<Long, Pair<HttpUrl, Boolean>>()
+    /** Thumbnail keys Nextcloud answered with 404; process lifetime, so new preview providers count after a restart. */
+    private val noPreview = ConcurrentHashMap.newKeySet<String>()
+
+    suspend fun account(accountId: Long): FilesAccount =
+        accounts.get(accountId) ?: throw FileNotFoundException("No file account $accountId")
+
+    suspend fun listChildren(accountId: Long, path: String): FileListing {
+        val now = clock.millis()
+        val fetched = fileDao.getEntry(accountId, path)?.childrenFetchedAt
+        val stale = fetched == null || now - fetched > FRESH_MS
+        val failure = refreshFailures[key(accountId, path)]?.takeIf { now - it.at < FRESH_MS }
+        return FileListing(fileDao.getChildren(accountId, path), stale && failure == null, failure?.message)
+    }
+
+    /** PROPFIND Depth 1 into the cache. Concurrent calls for the same folder share one request. */
+    suspend fun refreshChildren(accountId: Long, path: String): List<FileEntryEntity> {
+        val key = key(accountId, path)
+        val mine = CompletableDeferred<List<FileEntryEntity>>()
+        inFlight.putIfAbsent(key, mine)?.let { return it.await() }
+        try {
+            val result = fetchChildren(accountId, path)
+            refreshFailures.remove(key)
+            mine.complete(result)
+            return result
+        } catch (e: Throwable) {
+            if (e !is CancellationException) refreshFailures[key] = Failure(clock.millis(), e.message)
+            mine.completeExceptionally(e)
+            throw e
+        } finally {
+            inFlight.remove(key, mine)
+        }
+    }
+
+    private suspend fun fetchChildren(accountId: Long, path: String): List<FileEntryEntity> {
+        val account = account(accountId)
+        val url = DavPaths.urlFor(account.filesUrl, path, dir = true)
+        val entries = withContext(io) { client.list(url, account.auth, depth = 1) }.mapNotNull { it.toEntry(account) }
+        val self = entries.firstOrNull { it.path == path }
+            ?: FileEntryEntity(accountId = accountId, path = path, parentPath = DavPaths.parentPath(path), name = path.substringAfterLast('/'), isDir = true)
+        val children = entries.filter { it.path != path && it.parentPath == path }
+        fileDao.replaceChildren(accountId, self, children, clock.millis())
+        return fileDao.getChildren(accountId, path)
+    }
+
+    /** Cached entry, or a PROPFIND Depth 0 when it is not cached. Null when the server has no such path. */
+    suspend fun entry(accountId: Long, path: String): FileEntryEntity? =
+        fileDao.getEntry(accountId, path) ?: stat(accountId, path)
+
+    /** Fresh entry from the server, at most one PROPFIND per path and 60 s (R16). */
+    suspend fun revalidate(accountId: Long, path: String): FileEntryEntity? {
+        val key = key(accountId, path)
+        val now = clock.millis()
+        val last = revalidated[key]
+        if (last != null && now - last < FRESH_MS) fileDao.getEntry(accountId, path)?.let { return it }
+        return stat(accountId, path).also { revalidated[key] = now }
+    }
+
+    private suspend fun stat(accountId: Long, path: String): FileEntryEntity? {
+        val account = account(accountId)
+        val dir = fileDao.getEntry(accountId, path)?.isDir ?: (path == "")
+        val resource = withContext(io) { client.stat(DavPaths.urlFor(account.filesUrl, path, dir), account.auth) }
+        if (resource == null) {
+            if (path != "") forgetSubtree(accountId, path, deleteFiles = false)
+            return null
+        }
+        val entry = resource.toEntry(account) ?: return null
+        val old = fileDao.getEntry(accountId, entry.path)
+        fileDao.upsertEntries(listOf(entry.copy(id = old?.id ?: 0, childrenFetchedAt = old?.takeIf { it.etag == entry.etag }?.childrenFetchedAt)))
+        return fileDao.getEntry(accountId, entry.path)
+    }
+
+    // Operations (R11)
+
+    /** Creates an empty file; a taken name gets " (2)", " (3)" like the system does. Returns the new path. */
+    suspend fun createFile(accountId: Long, parentPath: String, name: String): String {
+        val account = account(accountId)
+        return withFreeName(account, parentPath, name, isDir = false) { url ->
+            client.put(url, account.auth, ByteArray(0).toRequestBody(mimeFor(name).toMediaType()), createOnly = true)
+        }
+    }
+
+    suspend fun createFolder(accountId: Long, parentPath: String, name: String): String {
+        val account = account(accountId)
+        return withFreeName(account, parentPath, name, isDir = true) { url -> client.mkcol(url, account.auth) }
+    }
+
+    /** Tries [name], then numbered names. A PROPFIND guards servers that ignore If-None-Match. */
+    private suspend fun withFreeName(account: FilesAccount, parentPath: String, name: String, isDir: Boolean, create: (HttpUrl) -> Unit): String {
+        for (n in 1..MAX_NAME_ATTEMPTS) {
+            val candidate = DavPaths.numberedName(name, n, isDir)
+            val path = join(parentPath, candidate)
+            val url = DavPaths.urlFor(account.filesUrl, path, isDir)
+            val created = withContext(io) {
+                if (client.stat(url, account.auth) != null) return@withContext false
+                try {
+                    create(url)
+                    true
+                } catch (e: DavHttpException) {
+                    // 412: create-only PUT lost a race; 405: MKCOL on an existing name.
+                    if (e.code == 412 || e.code == 405) false else throw e
+                }
+            }
+            if (created) {
+                invalidate(account.id, parentPath)
+                return path
+            }
+        }
+        throw NameClashException(name)
+    }
+
+    suspend fun delete(accountId: Long, path: String) {
+        require(path != "") { "The root cannot be deleted" }
+        val account = account(accountId)
+        withContext(io) {
+            try {
+                client.delete(urlOf(account, path), account.auth)
+            } catch (e: DavHttpException) {
+                if (e.code != 404) throw e
+            }
+        }
+        forgetSubtree(accountId, path, deleteFiles = true)
+        invalidate(accountId, DavPaths.parentPath(path))
+    }
+
+    suspend fun rename(accountId: Long, path: String, newName: String): String =
+        transfer(accountId, path, join(DavPaths.parentPath(path), newName), copy = false)
+
+    suspend fun move(accountId: Long, path: String, newParentPath: String): String =
+        transfer(accountId, path, join(newParentPath, path.substringAfterLast('/')), copy = false)
+
+    suspend fun copy(accountId: Long, path: String, newParentPath: String): String =
+        transfer(accountId, path, join(newParentPath, path.substringAfterLast('/')), copy = true)
+
+    private suspend fun transfer(accountId: Long, from: String, to: String, copy: Boolean): String {
+        require(from != "") { "The root cannot be moved" }
+        val account = account(accountId)
+        val dir = fileDao.getEntry(accountId, from)?.isDir ?: false
+        val fromUrl = DavPaths.urlFor(account.filesUrl, from, dir)
+        val toUrl = DavPaths.urlFor(account.filesUrl, to, dir)
+        withContext(io) {
+            try {
+                if (copy) client.copy(fromUrl, toUrl, account.auth) else client.move(fromUrl, toUrl, account.auth)
+            } catch (e: DavHttpException) {
+                // With Overwrite: F, 412 means the destination name is taken (RFC 4918 9.8.5, 9.9.4).
+                if (e.code == 412) throw NameClashException(to.substringAfterLast('/')) else throw e
+            }
+        }
+        // Whatever the cache knew at the destination is stale now.
+        forgetSubtree(accountId, to, deleteFiles = true)
+        if (!copy) {
+            fileDao.deleteEntrySubtree(accountId, from)
+            fileDao.moveLocalSubtree(accountId, from, to)
+            fileDao.movePinSubtree(accountId, from, to)
+            invalidate(accountId, DavPaths.parentPath(from))
+        }
+        invalidate(accountId, DavPaths.parentPath(to))
+        return to
+    }
+
+    // Content
+
+    /**
+     * Uploads [source] to [path]. [expectedEtag] null means a new file. When the server copy
+     * changed (412), the content goes to a conflict copy next to it instead (D11).
+     */
+    suspend fun upload(accountId: Long, path: String, source: File, expectedEtag: String?): UploadResult {
+        val account = account(accountId)
+        val key = key(accountId, path)
+        // A save that started from an ETag our own earlier upload replaced is not a conflict.
+        val ifMatch = ownUploads[key]?.takeIf { expectedEtag in it.replaced }?.latest ?: expectedEtag
+        val etag = try {
+            send(account, path, source, ifMatch = ifMatch, createOnly = ifMatch == null).also { newEtag ->
+                if (ifMatch != null && newEtag != null) {
+                    val own = ownUploads.getOrPut(key) { OwnUploads(mutableSetOf(), newEtag) }
+                    synchronized(own) {
+                        own.replaced += ifMatch
+                        expectedEtag?.let { own.replaced += it }
+                        own.latest = newEtag
+                    }
+                } else {
+                    ownUploads.remove(key)
+                }
+            }
+        } catch (e: PreconditionFailedException) {
+            val conflictName = DavPaths.conflictName(path.substringAfterLast('/'), LocalDateTime.now(clock))
+            for (n in 1..MAX_NAME_ATTEMPTS) {
+                val conflictPath = join(DavPaths.parentPath(path), DavPaths.numberedName(conflictName, n, isDir = false))
+                try {
+                    val conflictEtag = send(account, conflictPath, source, ifMatch = null, createOnly = true)
+                    afterUpload(accountId, conflictPath, conflictEtag, source.length())
+                    return UploadResult(conflictPath, conflictEtag, conflict = true)
+                } catch (clash: PreconditionFailedException) {
+                    continue
+                }
+            }
+            throw NameClashException(conflictName)
+        }
+        afterUpload(accountId, path, etag, source.length())
+        return UploadResult(path, etag, conflict = false)
+    }
+
+    private suspend fun send(account: FilesAccount, path: String, source: File, ifMatch: String?, createOnly: Boolean): String? {
+        val url = DavPaths.urlFor(account.filesUrl, path)
+        val nextcloud = account.nextcloud
+        return withContext(io) {
+            if (nextcloud != null && source.length() > chunkThreshold) {
+                val uploads = DavPaths.urlFor(nextcloud.first, "uploads/${nextcloud.second}", dir = true)
+                ChunkedUploader(client).upload(url, uploads, source, account.auth, chunkSize, ifMatch, createOnly)
+            } else {
+                client.put(url, account.auth, source.asRequestBody(mimeFor(path).toMediaType()), ifMatch, createOnly)
+            }
+        }
+    }
+
+    /** Records the new server state; an unknown ETag is stored as null so the next read revalidates. */
+    private suspend fun afterUpload(accountId: Long, path: String, etag: String?, size: Long) {
+        val old = fileDao.getEntry(accountId, path)
+        val entry = (old ?: FileEntryEntity(accountId = accountId, path = path, parentPath = DavPaths.parentPath(path), name = path.substringAfterLast('/'), isDir = false))
+            .copy(etag = etag, size = size, lastModified = clock.millis())
+        fileDao.upsertEntries(listOf(entry))
+        revalidated.remove(key(accountId, path))
+        invalidate(accountId, DavPaths.parentPath(path))
+    }
+
+    /** The local copy when it matches [etag] or holds unsent edits; null otherwise. */
+    suspend fun cachedFile(accountId: Long, path: String, etag: String?): File? {
+        val local = fileDao.getLocal(accountId, path) ?: return null
+        val file = File(local.localPath)
+        if (!file.exists() || !(local.dirty || (etag != null && local.etag == etag))) return null
+        fileDao.touchLocal(local.id, clock.millis())
+        return file
+    }
+
+    /** Any local copy, whatever its ETag; for reading while the server cannot be reached. */
+    suspend fun localCopy(accountId: Long, path: String): File? =
+        fileDao.getLocal(accountId, path)?.let { File(it.localPath) }?.takeIf { it.exists() }
+
+    /** Downloads the whole file, guarded by the PROPFIND ETag. */
+    suspend fun download(accountId: Long, path: String): File {
+        val entry = revalidate(accountId, path) ?: throw FileNotFoundException(path)
+        return fetch(accountId, path, entry.etag)
+    }
+
+    private suspend fun fetch(accountId: Long, path: String, etag: String?, pinned: Boolean? = null): File {
+        val account = account(accountId)
+        // Straight into the pins folder: a file moved out of the cache folder keeps the cache quota group.
+        val target = if (pinned ?: isPinned(accountId, path)) newPinFile(accountId) else newCacheFile(accountId)
+        val part = File(target.path + ".part")
+        try {
+            withContext(io) {
+                client.get(urlOf(account, path), account.auth, ifMatch = etag).use { download ->
+                    part.outputStream().use { download.body.copyTo(it) }
+                }
+            }
+            if (!part.renameTo(target)) throw IOException("Cannot store $path in the cache")
+        } finally {
+            part.delete()
+        }
+        return File(recordLocal(accountId, path, etag, target, pinned = pinned).localPath)
+    }
+
+    /** GET of [range] guarded by [etag]. A 412 (file changed while open) throws PreconditionFailedException. */
+    suspend fun readRange(accountId: Long, path: String, range: LongRange, etag: String?): RangeRead {
+        val account = account(accountId)
+        val url = urlOf(account, path)
+        val target = newCacheFile(accountId)
+        val part = File(target.path + ".part")
+        try {
+            val read = withContext(io) {
+                client.get(url, account.auth, range = range, ifMatch = etag).use { download ->
+                    if (download.partial) return@withContext RangeRead.Bytes(download.body.readBytes())
+                    part.outputStream().use { download.body.copyTo(it) }
+                    if (!part.renameTo(target)) throw IOException("Cannot store $path in the cache")
+                    RangeRead.Full(target)
+                }
+            }
+            return if (read is RangeRead.Full) RangeRead.Full(File(recordLocal(accountId, path, etag, read.file).localPath)) else read
+        } finally {
+            part.delete()
+        }
+    }
+
+    /**
+     * After an upload: [file] becomes the cached copy of [path] when the new ETag is known.
+     * Otherwise it is deleted together with any older copy, so no stale copy is served.
+     */
+    suspend fun adoptUpload(accountId: Long, path: String, etag: String?, file: File, originalPath: String = path): File? {
+        if (originalPath != path) {
+            // The content went to a conflict copy; the original keeps no pending record of it.
+            fileDao.getLocal(accountId, originalPath)?.takeIf { it.localPath == file.path }?.let { fileDao.deleteLocal(it.id) }
+        }
+        val old = fileDao.getLocal(accountId, path)
+        if (old != null && old.dirty && old.localPath != file.path) {
+            // A newer save of this file is waiting for its own upload; it wins.
+            file.delete()
+            return null
+        }
+        if (etag == null) {
+            fileDao.getLocal(accountId, path)?.let { old ->
+                File(old.localPath).delete()
+                fileDao.deleteLocal(old.id)
+            }
+            file.delete()
+            return null
+        }
+        val target = if (old?.pinned ?: isPinned(accountId, path)) newPinFile(accountId) else newCacheFile(accountId)
+        moveFile(file, target)
+        return File(recordLocal(accountId, path, etag, target).localPath)
+    }
+
+    private fun moveFile(from: File, to: File): File {
+        if (!from.renameTo(to)) {
+            from.copyTo(to, overwrite = true)
+            from.delete()
+        }
+        return to
+    }
+
+    fun newCacheFile(accountId: Long): File =
+        File(dirs.cache, "$accountId/${UUID.randomUUID()}").also { it.parentFile?.mkdirs() }
+
+    fun newPinFile(accountId: Long): File =
+        File(dirs.pins, "$accountId/${UUID.randomUUID()}").also { it.parentFile?.mkdirs() }
+
+    /** A saved file waiting for upload becomes the local copy, so reads see the edit before the upload. */
+    suspend fun recordPendingUpload(accountId: Long, path: String, baseEtag: String?, file: File) =
+        recordLocal(accountId, path, baseEtag, file, dirty = true)
+
+    /** A file for content waiting to be uploaded; outside the cache, so the system does not clear it. */
+    fun newUploadFile(accountId: Long): File =
+        File(dirs.uploads, "$accountId/${UUID.randomUUID()}").also { it.parentFile?.mkdirs() }
+
+    /**
+     * Registers [file] as the local copy of [path]; a previous copy in another file is deleted.
+     * A pinned copy moves out of the cache folder, which the system may clear.
+     */
+    suspend fun recordLocal(accountId: Long, path: String, etag: String?, file: File, dirty: Boolean = false, pinned: Boolean? = null): FileLocalEntity {
+        val old = fileDao.getLocal(accountId, path)
+        val keep = pinned ?: old?.pinned ?: isPinned(accountId, path)
+        val stored = if (keep && !dirty && file.isIn(dirs.cache)) moveFile(file, newPinFile(accountId)) else file
+        if (old != null && old.localPath != stored.path) File(old.localPath).delete()
+        fileDao.upsertLocal(
+            FileLocalEntity(
+                id = old?.id ?: 0, accountId = accountId, path = path, etag = etag, localPath = stored.path,
+                size = stored.length(), lastAccess = clock.millis(), pinned = keep, dirty = dirty
+            )
+        )
+        return fileDao.getLocal(accountId, path)!!
+    }
+
+    /** Deletes least recently used unpinned copies until they fit in [limitBytes]. Returns the count. */
+    suspend fun evict(limitBytes: Long = cacheLimit()): Int {
+        var total = fileDao.unpinnedSize()
+        var count = 0
+        for (local in fileDao.getUnpinnedByAge()) {
+            if (total <= limitBytes) break
+            if (local.dirty) continue
+            File(local.localPath).delete()
+            fileDao.deleteLocal(local.id)
+            total -= local.size
+            count++
+        }
+        return count
+    }
+
+    /** Deletes the unpinned copies and thumbnails of one account, except unsent edits. Returns the copy count. */
+    suspend fun clearCache(accountId: Long): Int {
+        File(dirs.cache, "$accountId/$THUMBS").deleteRecursively()
+        var count = 0
+        for (local in fileDao.getUnpinnedByAge()) {
+            if (local.accountId != accountId || local.dirty) continue
+            File(local.localPath).delete()
+            fileDao.deleteLocal(local.id)
+            count++
+        }
+        return count
+    }
+
+    /**
+     * Deletes the files on disk of every account not in [accountIds]; their rows went with the
+     * account (foreign key cascade). Returns the ids whose folders were removed.
+     */
+    fun deleteFilesExcept(accountIds: Set<Long>): Set<Long> {
+        val removed = mutableSetOf<Long>()
+        for (dir in listOf(dirs.cache, dirs.pins, dirs.uploads)) {
+            dir.listFiles()?.forEach { child ->
+                val id = child.name.toLongOrNull() ?: return@forEach
+                if (id !in accountIds && child.deleteRecursively()) removed += id
+            }
+        }
+        return removed
+    }
+
+    fun cacheSize(accountId: Long) = fileDao.unpinnedSizeFlow(accountId)
+    fun pinnedSize(accountId: Long) = fileDao.pinnedSizeFlow(accountId)
+    fun pins(accountId: Long) = fileDao.getPinsFlow(accountId)
+
+    // Pins (R17)
+
+    /** Keeps [path] (a folder covers everything below it) available offline; the pin worker fetches the content. */
+    suspend fun pin(accountId: Long, path: String, isDir: Boolean) {
+        require(path != "") { "The root cannot be pinned" }
+        val existing = fileDao.getPin(accountId, path)
+        fileDao.upsertPin(FilePinEntity(id = existing?.id ?: 0, accountId = accountId, path = path, isDir = isDir, createdAt = existing?.createdAt ?: clock.millis()))
+        fileDao.getLocalSubtree(accountId, path).filter { !it.pinned }.forEach { setPinned(it, true) }
+    }
+
+    /** Removes the pin of [path]; copies not covered by another pin become normal cache entries. */
+    suspend fun unpin(accountId: Long, path: String) {
+        fileDao.deletePin(accountId, path)
+        val pins = fileDao.getPins(accountId)
+        fileDao.getLocalSubtree(accountId, path).filter { it.pinned && !covered(pins, it.path) }.forEach { setPinned(it, false) }
+    }
+
+    suspend fun isPinned(accountId: Long, path: String): Boolean = covered(fileDao.getPins(accountId), path)
+
+    private fun covered(pins: List<FilePinEntity>, path: String) = pins.any { path == it.path || path.startsWith(it.path + "/") }
+
+    private suspend fun setPinned(local: FileLocalEntity, pinned: Boolean) {
+        val file = File(local.localPath)
+        val stored = if (pinned && !local.dirty && file.isIn(dirs.cache)) moveFile(file, newPinFile(local.accountId)) else file
+        fileDao.upsertLocal(local.copy(localPath = stored.path, pinned = pinned))
+    }
+
+    /**
+     * Brings every pin of the account up to date (R17): folders are walked level by level with
+     * PROPFIND Depth 1, new or changed files are fetched, copies of files the server removed are
+     * dropped. Unsent edits are never overwritten; they come back in [PinSyncResult.dirty].
+     */
+    suspend fun syncPins(accountId: Long): PinSyncResult {
+        account(accountId)
+        var downloaded = 0
+        var removed = 0
+        for (pin in fileDao.getPins(accountId)) {
+            if (pin.isDir) {
+                val (fetched, dropped) = syncPinnedFolder(accountId, pin.path)
+                downloaded += fetched
+                removed += dropped
+            } else {
+                val entry = stat(accountId, pin.path)
+                if (entry == null) {
+                    removed += dropCopies(accountId, pin.path)
+                    fileDao.deletePin(accountId, pin.path)
+                } else if (!entry.isDir && ensurePinnedCopy(accountId, entry)) {
+                    downloaded++
+                }
+            }
+        }
+        return PinSyncResult(downloaded, removed, fileDao.getDirty(accountId))
+    }
+
+    private suspend fun syncPinnedFolder(accountId: Long, root: String): Pair<Int, Int> {
+        val onServer = mutableSetOf<String>()
+        var downloaded = 0
+        val queue = ArrayDeque(listOf(root))
+        while (queue.isNotEmpty()) {
+            val folder = queue.removeFirst()
+            val children = try {
+                refreshChildren(accountId, folder)
+            } catch (e: DavHttpException) {
+                if (e.code != 404) throw e
+                if (folder == root) {
+                    val dropped = dropCopies(accountId, root)
+                    fileDao.deletePin(accountId, root)
+                    return 0 to dropped
+                }
+                // A subfolder removed during the walk: its copies count as removed below.
+                continue
+            }
+            for (child in children) {
+                onServer += child.path
+                if (child.isDir) queue += child.path
+                else if (ensurePinnedCopy(accountId, child)) downloaded++
+            }
+        }
+        var removed = 0
+        for (local in fileDao.getLocalSubtree(accountId, root)) {
+            if (local.path == root || local.path in onServer || local.dirty) continue
+            File(local.localPath).delete()
+            fileDao.deleteLocal(local.id)
+            removed++
+        }
+        return downloaded to removed
+    }
+
+    /** True when the file had to be fetched; a copy at the same ETag or with unsent edits stays. */
+    private suspend fun ensurePinnedCopy(accountId: Long, entry: FileEntryEntity): Boolean {
+        val local = fileDao.getLocal(accountId, entry.path)
+        val current = local != null && File(local.localPath).exists() && entry.etag != null && local.etag == entry.etag
+        if (local != null && (local.dirty || current)) {
+            if (!local.pinned) setPinned(local, true)
+            return false
+        }
+        fetch(accountId, entry.path, entry.etag, pinned = true)
+        return true
+    }
+
+    private suspend fun dropCopies(accountId: Long, path: String): Int {
+        val doomed = fileDao.getLocalSubtree(accountId, path).filter { !it.dirty }
+        doomed.forEach { local ->
+            File(local.localPath).delete()
+            fileDao.deleteLocal(local.id)
+        }
+        return doomed.size
+    }
+
+    /** Total size below a folder: the server's folder size when it reports one (Nextcloud), else a walk. */
+    suspend fun folderSize(accountId: Long, path: String): Long {
+        stat(accountId, path)?.takeIf { it.isDir && it.size > 0 }?.let { return it.size }
+        var total = 0L
+        val queue = ArrayDeque(listOf(path))
+        while (queue.isNotEmpty()) {
+            for (child in refreshChildren(accountId, queue.removeFirst())) {
+                if (child.isDir) queue += child.path else total += child.size
+            }
+        }
+        return total
+    }
+
+    // Nextcloud extras and search (R18, R20, R21)
+
+    suspend fun isNextcloud(accountId: Long): Boolean = account(accountId).nextcloud != null
+
+    /** Result of [checkSearchSupport] for the account's current files URL, or null while unchecked. */
+    suspend fun knownSearchSupport(accountId: Long): Boolean? {
+        val known = searchSupport[accountId] ?: return null
+        return known.second.takeIf { known.first == account(accountId).filesUrl }
+    }
+
+    /** OPTIONS for RFC 5323 search (R20). Nextcloud announces DASL on its DAV root, not on the files URL. */
+    suspend fun checkSearchSupport(accountId: Long): Boolean {
+        knownSearchSupport(accountId)?.let { return it }
+        val account = account(accountId)
+        val target = account.nextcloud?.first ?: account.filesUrl
+        val supported = withContext(io) { client.supportsSearch(target, account.auth) }
+        searchSupport[accountId] = account.filesUrl to supported
+        return supported
+    }
+
+    /** Files and folders below the files URL whose name contains [query]; the files URL itself is no hit. */
+    suspend fun search(accountId: Long, query: String): List<FileEntryEntity> {
+        val account = account(accountId)
+        val nextcloud = account.nextcloud
+        val davRoot = nextcloud?.first ?: account.filesUrl
+        val scope = nextcloud?.let { "/" + DavPaths.relativePath(it.first, account.filesUrl) } ?: account.filesUrl.toString()
+        val hits = withContext(io) { client.search(davRoot, scope, query, account.auth) }
+        return hits.mapNotNull { it.toEntry(account) }.filter { it.path.isNotEmpty() }
+    }
+
+    /** Paths among [entries] that get a thumbnail (R18): previewable types on Nextcloud, local image copies elsewhere. */
+    suspend fun thumbnailPaths(accountId: Long, entries: List<FileEntryEntity>): Set<String> {
+        val nextcloud = account(accountId).nextcloud != null
+        return entries.filter { entry ->
+            if (entry.isDir) return@filter false
+            val mime = entry.mimeType ?: mimeFor(entry.name)
+            if (nextcloud) entry.fileId != null && PREVIEW_TYPES.any { mime.startsWith(it) }
+            else mime.startsWith("image/") && localCopy(accountId, entry.path) != null
+        }.mapTo(mutableSetOf()) { it.path }
+    }
+
+    /**
+     * Thumbnail of [path] at most [px] square, or null. A local copy of an image is its own
+     * thumbnail; Nextcloud renders the rest. Nothing is downloaded just for a thumbnail elsewhere.
+     */
+    suspend fun thumbnail(accountId: Long, path: String, px: Int): File? {
+        val entry = fileDao.getEntry(accountId, path) ?: return null
+        if ((entry.mimeType ?: mimeFor(entry.name)).startsWith("image/")) localCopy(accountId, path)?.let { return it }
+        val account = account(accountId)
+        val server = DavPaths.nextcloudServer(account.filesUrl) ?: return null
+        val fileId = entry.fileId ?: return null
+        val version = "${fileId}_${Integer.toHexString((entry.etag ?: "").hashCode())}_"
+        val dir = File(dirs.cache, "$accountId/$THUMBS")
+        val file = File(dir, "$version$px")
+        if (file.exists()) return file
+        val key = "$accountId/${file.name}"
+        if (key in noPreview) return null
+        val bytes = runInterruptible(io) { client.preview(server, fileId, px, account.auth) }
+        if (bytes == null) {
+            noPreview += key
+            return null
+        }
+        dir.mkdirs()
+        // Thumbnails of older versions of the file are useless now.
+        dir.listFiles { f -> f.name.startsWith("${fileId}_") && !f.name.startsWith(version) }?.forEach { it.delete() }
+        val part = File(file.path + ".part")
+        part.writeBytes(bytes)
+        if (!part.renameTo(file)) {
+            part.delete()
+            return null
+        }
+        return file
+    }
+
+    /** URL of an existing read-only public link of [path] (Nextcloud only, R21), or null. */
+    suspend fun existingPublicLink(accountId: Long, path: String): String? {
+        val (account, server, homePath) = shareTarget(accountId, path)
+        return withContext(io) { client.findPublicLink(server, homePath, account.auth) }
+    }
+
+    suspend fun createPublicLink(accountId: Long, path: String, password: String?, expireDate: LocalDate?): String {
+        val (account, server, homePath) = shareTarget(accountId, path)
+        return withContext(io) { client.createPublicLink(server, homePath, account.auth, password, expireDate) }
+    }
+
+    private suspend fun shareTarget(accountId: Long, path: String): Triple<FilesAccount, HttpUrl, String> {
+        val account = account(accountId)
+        val server = DavPaths.nextcloudServer(account.filesUrl) ?: throw IOException("Share links need Nextcloud")
+        val homePath = DavPaths.nextcloudHomePath(account.filesUrl, path) ?: throw IOException("$path is outside the Nextcloud home")
+        return Triple(account, server, homePath)
+    }
+
+    private fun File.isIn(dir: File) = canonicalPath.startsWith(dir.canonicalPath + File.separator)
+
+    private suspend fun forgetSubtree(accountId: Long, path: String, deleteFiles: Boolean) {
+        fileDao.deleteEntrySubtree(accountId, path)
+        if (!deleteFiles) return
+        fileDao.getLocalSubtree(accountId, path).forEach { local ->
+            File(local.localPath).delete()
+            fileDao.deleteLocal(local.id)
+        }
+        fileDao.deletePinSubtree(accountId, path)
+    }
+
+    private suspend fun invalidate(accountId: Long, folderPath: String) =
+        fileDao.setChildrenFetchedAt(accountId, folderPath, null)
+
+    private suspend fun urlOf(account: FilesAccount, path: String): HttpUrl =
+        DavPaths.urlFor(account.filesUrl, path, fileDao.getEntry(account.id, path)?.isDir ?: false)
+
+    private fun DavResource.toEntry(account: FilesAccount): FileEntryEntity? {
+        val path = DavPaths.relativePath(account.filesUrl, url) ?: return null
+        return FileEntryEntity(
+            accountId = account.id, path = path, parentPath = DavPaths.parentPath(path),
+            name = path.substringAfterLast('/'), isDir = isDir, size = size, mimeType = mimeType,
+            etag = etag, lastModified = lastModified, fileId = fileId, permissions = permissions
+        )
+    }
+
+    private fun key(accountId: Long, path: String) = "$accountId/$path"
+
+    private fun join(parent: String, name: String) = if (parent.isEmpty()) name else "$parent/$name"
+
+    companion object {
+        const val FRESH_MS = 60_000L
+        const val CHUNK_THRESHOLD = 10L * 1024 * 1024
+        const val DEFAULT_CACHE_LIMIT = 500L * 1024 * 1024
+        private const val MAX_NAME_ATTEMPTS = 50
+        private const val THUMBS = "thumbs"
+        /** Types the Nextcloud preview endpoint may render; it answers 404 where no provider is enabled. */
+        private val PREVIEW_TYPES = listOf("image/", "video/", "text/", "application/pdf")
+
+        fun mimeFor(name: String): String =
+            URLConnection.guessContentTypeFromName(name.substringAfterLast('/')) ?: "application/octet-stream"
+    }
+}

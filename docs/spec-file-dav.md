@@ -78,8 +78,9 @@ Defaults set during grilling and confirmed with the summary:
   validates the URL as a WebDAV collection and creates an account with calendars,
   contacts and tasks disabled and `files_enabled = true`. It does not run CalDAV/CardDAV
   discovery, so "No CalDAV or CardDAV services found" never appears for it.
-- **R5.** The add-account screen and the release notes name Nextcloud/ownCloud and generic
-  WebDAV as tested, and Synology WebDAV and cloud providers as untested (D3).
+- **R5.** The add-account screen and the release notes name Nextcloud and generic WebDAV as
+  tested, and ownCloud, Synology WebDAV and cloud providers as untested (D3: only a Docker
+  Nextcloud and rclone are tested).
 
 ### 4.2 DocumentsProvider
 
@@ -138,20 +139,23 @@ Defaults set during grilling and confirmed with the summary:
 
 ### 4.5 Thumbnails, search, share links
 
-- **R18. Thumbnails.** Nextcloud: `GET index.php/core/preview` with the file id and target
-  size (parameter names to be confirmed against a Nextcloud 30+ server in phase 5).
+- **R18. Thumbnails.** Nextcloud: `GET index.php/core/preview?fileId=<id>&x=<px>&y=<px>&a=1`
+  (measured on Nextcloud 34; a file without a preview answers 404, which is remembered).
   Other servers: only files already in the cache or pinned, decoded locally. No download
   just for a thumbnail.
 - **R19. Files tab.** A fifth account tab "Files" (only when `files_enabled`): folder
   browser with breadcrumb, pin toggle per file and folder (folder shows total size before
   pinning), cache usage with "Clear cache", cache-limit setting, Wi-Fi-only switch for pins,
   and on Nextcloud "Copy public link".
-- **R20. Search.** `OPTIONS` on the files root; if the `DASL` response header contains
-  `<DAV:basicsearch>`, the root sets `FLAG_SUPPORTS_SEARCH`. `querySearchDocuments` sends
+- **R20. Search.** `OPTIONS` on the DAV root (Nextcloud: `remote.php/dav/`, which carries the
+  `DASL` header; other servers: the files URL); if `DASL` contains `<DAV:basicsearch>`, the root
+  sets `FLAG_SUPPORTS_SEARCH`. `querySearchDocuments` sends
   `SEARCH` to the DAV root (Nextcloud: `remote.php/dav/`) with scope `/files/<user>`,
   depth infinity, `<d:like>` on `displayname` with `%query%`, limit 100.
 - **R21. Share links.** Nextcloud only. `GET /ocs/v2.php/apps/files_sharing/api/v1/shares?path=<path>`
-  with header `OCS-APIRequest: true`; reuse an existing public link (`share_type` 3, read-only).
+  with header `OCS-APIRequest: true`; reuse an existing public link (`share_type` 3, read-only:
+  no update, create or delete bit; Nextcloud stores such a link as permissions 17). The path is
+  relative to the user's home, not to the files URL.
   Otherwise `POST` the same endpoint with `shareType=3`, `path`, `permissions=1` and optional
   `password` and `expireDate`. The link goes to the clipboard.
 
@@ -168,13 +172,15 @@ Defaults set during grilling and confirmed with the summary:
 - **R24.** Stored fingerprint and a different certificate that also fails the platform
   check: every request of the account fails, sync stops for that account, a notification
   shows old and new fingerprint; the app offers accept (replace the pin) or reject (D19).
-  A certificate that now passes the platform check is accepted and the pin is cleared.
+  A certificate that now passes the platform check is accepted; the stored pin is then unused
+  and the user can remove it in account settings.
 - **R25.** For a matching pinned certificate the hostname check is skipped for that host only,
   because self-signed NAS certificates often name another host or an IP address.
-- **R26.** The trust manager applies to every request to the account's server: discovery,
-  CalDAV, CardDAV and files. WebCal feeds keep the plain system check, because their URLs
-  are usually on other hosts. HTTP clients are built per account from the singleton through
-  `newBuilder()` with the account's SSL socket factory.
+- **R26.** The trust manager is installed once on the shared `OkHttpClient` and looks pins up
+  by the connected host (the hosts of the account's server URL and files URL). So every request
+  to that server uses the pin: discovery, CalDAV, CardDAV, files, and a WebCal feed on the same
+  host. Other hosts never match a pin. Changed from per-account clients during phase 2, because
+  one host-keyed trust manager covers all about 20 call sites without changing them.
 
 ### 4.7 Data, backup, privacy
 

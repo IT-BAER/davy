@@ -66,7 +66,19 @@ data class AccountEntity(
     val certificateFingerprint: String? = null,
     
     @ColumnInfo(name = "notes")
-    val notes: String? = null  // User notes/comments for this account
+    val notes: String? = null,  // User notes/comments for this account
+
+    /** WebDAV file access (Files app mount) is on for this account. */
+    @ColumnInfo(name = "files_enabled", defaultValue = "0")
+    val filesEnabled: Boolean = false,
+
+    /** WebDAV collection URL of the files root, with trailing slash. */
+    @ColumnInfo(name = "files_url")
+    val filesUrl: String? = null,
+
+    /** Offline pins refresh only on unmetered networks. */
+    @ColumnInfo(name = "files_pins_wifi_only", defaultValue = "0")
+    val filesPinsWifiOnly: Boolean = false
 )
 
 /**

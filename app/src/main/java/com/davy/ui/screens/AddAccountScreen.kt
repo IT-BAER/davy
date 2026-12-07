@@ -1,5 +1,8 @@
 package com.davy.ui.screens
 
+import com.davy.data.remote.tls.findUntrustedCertificate
+import com.davy.ui.components.CertificatePrompt
+import com.davy.ui.components.CertificateTrustDialog
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -55,6 +58,10 @@ import com.davy.data.remote.caldav.PrincipalDiscovery as CalDAVPrincipalDiscover
 import com.davy.data.remote.carddav.PrincipalDiscovery as CardDAVPrincipalDiscovery
 import com.davy.data.remote.oauth.NextcloudLoginFlowV2
 import com.davy.data.remote.oauth.LoginFlowInitiation
+import com.davy.data.remote.webdav.DavAuth
+import com.davy.data.remote.webdav.FilesDiscovery
+import com.davy.data.remote.webdav.FilesUrlException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.davy.data.repository.AccountRepository
 import com.davy.data.repository.AddressBookRepository
 import com.davy.data.repository.CalendarRepository
@@ -94,6 +101,13 @@ fun AddAccountScreen(
     viewModel: AddAccountViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    uiState.certificatePrompt?.let { prompt ->
+        CertificateTrustDialog(
+            prompt = prompt,
+            onTrust = viewModel::onTrustCertificate,
+            onReject = viewModel::onRejectCertificate
+        )
+    }
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1208,7 +1222,9 @@ fun AddAccountScreen(
                     }
                 }
             }
-            
+
+            FilesOnlyMethodSection(uiState = uiState, viewModel = viewModel, visible = showManualCard)
+
             // Error message display
             if (uiState.errorMessage != null) {
                 Card(
@@ -1449,6 +1465,147 @@ fun PasswordTextFieldWithAutofill(
     )
 }
 
+/** Card and form for a files-only WebDAV account (spec R4, R5). */
+@Composable
+private fun FilesOnlyMethodSection(uiState: AddAccountUiState, viewModel: AddAccountViewModel, visible: Boolean) {
+    val focusManager = LocalFocusManager.current
+    val selected = uiState.loginMethod == LoginMethod.WEBDAV_FILES
+    AnimatedVisibility(visible = visible, enter = fadeIn(animationSpec = tween(350)), exit = fadeOut()) {
+        OutlinedCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+            onClick = { viewModel.onLoginMethodSelected(if (selected) null else LoginMethod.WEBDAV_FILES) }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        imageVector = Icons.Default.Folder,
+                        contentDescription = null,
+                        modifier = Modifier.size(32.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(16.dp))
+                    Column {
+                        Text(
+                            text = stringResource(R.string.files_only_account),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold
+                        )
+                        Text(
+                            text = stringResource(R.string.files_only_account_description),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (selected) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+    AnimatedVisibility(
+        visible = selected,
+        enter = expandVertically(animationSpec = tween(300), expandFrom = Alignment.Top) + fadeIn(animationSpec = tween(300)),
+        exit = shrinkVertically(animationSpec = tween(300), shrinkTowards = Alignment.Top) + fadeOut(animationSpec = tween(300))
+    ) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                OutlinedTextField(
+                    value = uiState.accountName,
+                    onValueChange = viewModel::onAccountNameChanged,
+                    label = { Text(stringResource(id = R.string.account_name)) },
+                    placeholder = { Text(stringResource(id = R.string.account_name_placeholder)) },
+                    singleLine = true,
+                    isError = uiState.accountNameError != null,
+                    supportingText = uiState.accountNameError?.let { { Text(it) } },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = uiState.serverUrl,
+                    onValueChange = viewModel::onServerUrlChanged,
+                    label = { Text(stringResource(id = R.string.files_webdav_url)) },
+                    placeholder = { Text(stringResource(id = R.string.files_webdav_url_placeholder)) },
+                    leadingIcon = {
+                        Text(
+                            text = uiState.protocol,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                            modifier = Modifier.padding(start = 12.dp)
+                        )
+                    },
+                    singleLine = true,
+                    isError = uiState.serverUrlError != null,
+                    supportingText = uiState.serverUrlError?.let { { Text(it) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                UsernameTextFieldWithAutofill(
+                    value = uiState.username,
+                    onValueChange = viewModel::onUsernameChanged,
+                    isError = uiState.usernameError != null,
+                    supportingText = uiState.usernameError?.let { { Text(it) } },
+                    onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                var passwordVisible by remember { mutableStateOf(false) }
+                PasswordTextFieldWithAutofill(
+                    value = uiState.password,
+                    onValueChange = viewModel::onPasswordChanged,
+                    passwordVisible = passwordVisible,
+                    onPasswordVisibilityChanged = { passwordVisible = it },
+                    isError = uiState.passwordError != null,
+                    supportingText = uiState.passwordError?.let { { Text(it) } },
+                    onDone = {
+                        focusManager.clearFocus()
+                        viewModel.onAddFilesAccountClicked()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = viewModel::onAddFilesAccountClicked,
+                    enabled = !uiState.isLoading,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    if (uiState.isLoading) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(id = R.string.connecting), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    } else {
+                        Icon(imageVector = Icons.Default.Add, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(id = R.string.add_account), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Text(
+                    text = stringResource(id = R.string.files_server_support),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
 data class AddAccountUiState(
     val loginMethod: LoginMethod? = null, // null = showing method selection, non-null = method selected
     val accountName: String = "",
@@ -1468,15 +1625,28 @@ data class AddAccountUiState(
     val isNextcloudLogin: Boolean = false,
     val nextcloudLoginUrl: String? = null,
     val autodiscoveryFailed: Boolean = false,
-    val passwordVisible: Boolean = false
+    val passwordVisible: Boolean = false,
+    val certificatePrompt: com.davy.ui.components.CertificatePrompt? = null
 )
 
 enum class LoginMethod {
     NEXTCLOUD,
     ICLOUD,
     FASTMAIL,
-    OTHER_SERVER
+    OTHER_SERVER,
+    WEBDAV_FILES
 }
+
+/** Readable message for a files URL that failed validation. */
+fun filesUrlMessage(context: Context, reason: FilesUrlException.Reason): String = context.getString(
+    when (reason) {
+        FilesUrlException.Reason.NOT_FOUND -> R.string.files_url_not_found
+        FilesUrlException.Reason.NOT_A_FOLDER -> R.string.files_url_not_folder
+        FilesUrlException.Reason.UNAUTHORIZED -> R.string.files_url_unauthorized
+        FilesUrlException.Reason.NOT_WEBDAV -> R.string.files_url_not_webdav
+        FilesUrlException.Reason.CONNECTION -> R.string.connection_failed
+    }
+)
 
 @HiltViewModel
 class AddAccountViewModel @Inject constructor(
@@ -1494,6 +1664,8 @@ class AddAccountViewModel @Inject constructor(
     private val androidAccountManager: AndroidAccountManager,
     private val calendarContractSync: CalendarContractSync,
     private val nextcloudLoginFlow: NextcloudLoginFlowV2,
+    private val certificatePins: com.davy.data.remote.tls.CertificatePins,
+    private val filesDiscovery: FilesDiscovery,
     @ApplicationContext private val appContext: Context
 ) : ViewModel() {
     
@@ -1694,6 +1866,11 @@ class AddAccountViewModel @Inject constructor(
                     password = state.password
                 )
                 
+                // A discovered remote.php endpoint means Nextcloud, which also serves files (R2).
+                val isNextcloud = listOfNotNull(normalizedUrl, authResult.calDavEndpoint, authResult.cardDavEndpoint)
+                    .any { it.contains("/remote.php/") || it.endsWith("/remote.php") }
+                val filesUrl = if (isNextcloud) discoverNextcloudFiles(normalizedUrl, state.username, state.password) else null
+
                 // Step 3: Create account
                 val account = Account(
                     id = 0, // Will be auto-generated
@@ -1708,7 +1885,9 @@ class AddAccountViewModel @Inject constructor(
                     createdAt = System.currentTimeMillis(),
                     lastAuthenticatedAt = System.currentTimeMillis(),
                     authType = AuthType.BASIC,
-                    certificateFingerprint = null
+                    certificateFingerprint = certificatePins.consumeAccepted(normalizedUrl),
+                    filesEnabled = filesUrl != null,
+                    filesUrl = filesUrl
                 )
                 
                 val accountId = accountRepository.insert(account)
@@ -2029,13 +2208,128 @@ class AddAccountViewModel @Inject constructor(
                 )
                 
             } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    isLoading = false,
-                    autodiscoveryFailed = true,
-                    errorMessage = appContext.getString(R.string.failed_to_add_account, e.message ?: appContext.getString(R.string.unknown))
-                )
+                val untrusted = e.findUntrustedCertificate()
+                _uiState.value = if (untrusted != null) {
+                    _uiState.value.copy(isLoading = false, certificatePrompt = CertificatePrompt.from(untrusted))
+                } else {
+                    _uiState.value.copy(
+                        isLoading = false,
+                        autodiscoveryFailed = true,
+                        errorMessage = appContext.getString(R.string.failed_to_add_account, e.message ?: appContext.getString(R.string.unknown))
+                    )
+                }
             }
         }
+    }
+
+    /** The user trusts the shown certificate: remember it and repeat the add. */
+    fun onTrustCertificate() {
+        val prompt = _uiState.value.certificatePrompt ?: return
+        certificatePins.accept(prompt.host, prompt.fingerprint)
+        _uiState.value = _uiState.value.copy(certificatePrompt = null)
+        if (_uiState.value.loginMethod == LoginMethod.WEBDAV_FILES) onAddFilesAccountClicked() else onAddAccountClicked()
+    }
+
+    /**
+     * Files-only account (spec R4): validates the URL as a WebDAV collection and stores it as the
+     * files root. No CalDAV/CardDAV discovery, so calendars, contacts and tasks stay off.
+     */
+    fun onAddFilesAccountClicked() {
+        val state = _uiState.value
+        var hasError = false
+        if (state.accountName.isBlank()) {
+            _uiState.value = _uiState.value.copy(accountNameError = appContext.getString(R.string.account_name_required))
+            hasError = true
+        }
+        if (state.serverUrl.isBlank()) {
+            _uiState.value = _uiState.value.copy(serverUrlError = appContext.getString(R.string.server_url_required))
+            hasError = true
+        }
+        if (state.username.isBlank()) {
+            _uiState.value = _uiState.value.copy(usernameError = appContext.getString(R.string.username_required))
+            hasError = true
+        }
+        if (state.password.isBlank()) {
+            _uiState.value = _uiState.value.copy(passwordError = appContext.getString(R.string.password_required))
+            hasError = true
+        }
+        if (hasError) return
+
+        val url = (HTTPS_PREFIX + state.serverUrl.trim()).toHttpUrlOrNull()
+        if (url == null) {
+            _uiState.value = _uiState.value.copy(serverUrlError = appContext.getString(R.string.invalid_server_url))
+            return
+        }
+        val serverUrl = url.toString().trimEnd('/')
+
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(isLoading = true, errorMessage = null)
+            try {
+                val existing = accountRepository.findByServerAndUsername(serverUrl, state.username)
+                if (existing != null) {
+                    _uiState.value = _uiState.value.copy(
+                        isLoading = false,
+                        errorMessage = appContext.getString(R.string.account_exists_message, existing.accountName)
+                    )
+                    return@launch
+                }
+                val filesUrl = withContext(Dispatchers.IO) {
+                    filesDiscovery.validate(url, DavAuth(state.username, state.password))
+                }
+                val now = System.currentTimeMillis()
+                val account = Account(
+                    id = 0,
+                    accountName = state.accountName,
+                    serverUrl = serverUrl,
+                    username = state.username,
+                    displayName = state.accountName,
+                    email = if (state.username.contains("@")) state.username else null,
+                    calendarEnabled = false,
+                    contactsEnabled = false,
+                    tasksEnabled = false,
+                    createdAt = now,
+                    lastAuthenticatedAt = now,
+                    authType = AuthType.BASIC,
+                    certificateFingerprint = certificatePins.consumeAccepted(serverUrl),
+                    filesEnabled = true,
+                    filesUrl = filesUrl.toString()
+                )
+                val accountId = accountRepository.insert(account)
+                withContext(Dispatchers.IO) { credentialStore.storePassword(accountId, state.password) }
+                androidAccountManager.createOrUpdateAccount(account.accountName, state.password)
+                _uiState.value = _uiState.value.copy(isLoading = false, accountCreated = true)
+            } catch (e: Exception) {
+                Timber.w(e, "Files-only account failed")
+                val untrusted = e.findUntrustedCertificate()
+                _uiState.value = when {
+                    untrusted != null -> _uiState.value.copy(isLoading = false, certificatePrompt = CertificatePrompt.from(untrusted))
+                    e is FilesUrlException -> _uiState.value.copy(isLoading = false, serverUrlError = filesUrlMessage(appContext, e.reason))
+                    else -> _uiState.value.copy(
+                        isLoading = false,
+                        errorMessage = appContext.getString(R.string.failed_to_add_account, e.message ?: appContext.getString(R.string.unknown))
+                    )
+                }
+            }
+        }
+    }
+
+    /** Files root for a Nextcloud server, or null. Never fails the account creation except for an untrusted certificate. */
+    private suspend fun discoverNextcloudFiles(serverUrl: String, username: String, password: String): String? =
+        withContext(Dispatchers.IO) {
+            try {
+                filesDiscovery.discoverNextcloud(serverUrl, DavAuth(username, password))?.toString()
+            } catch (e: Exception) {
+                e.findUntrustedCertificate()?.let { throw it }
+                Timber.w(e, "Files discovery failed")
+                null
+            }
+        }
+
+    fun onRejectCertificate() {
+        _uiState.value = _uiState.value.copy(
+            certificatePrompt = null,
+            errorMessage = appContext.getString(R.string.certificate_untrusted_title)
+        )
     }
     
     /**
@@ -3128,7 +3422,8 @@ class AddAccountViewModel @Inject constructor(
                 username = username,
                 password = appPassword
             )
-            
+            val filesUrl = discoverNextcloudFiles(normalizedUrl, username, appPassword)
+
             // Create account
             val account = Account(
                 id = 0,
@@ -3143,7 +3438,9 @@ class AddAccountViewModel @Inject constructor(
                 createdAt = System.currentTimeMillis(),
                 lastAuthenticatedAt = System.currentTimeMillis(),
                 authType = AuthType.APP_PASSWORD, // Nextcloud app password
-                certificateFingerprint = null
+                certificateFingerprint = null,
+                filesEnabled = filesUrl != null,
+                filesUrl = filesUrl
             )
             
             val accountId = accountRepository.insert(account)

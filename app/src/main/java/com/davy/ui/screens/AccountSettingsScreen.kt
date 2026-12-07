@@ -110,7 +110,11 @@ fun AccountSettingsScreen(
                     viewModel.onTestCredentialsClicked(serverUrl, username, password)
                 },
                 onReAuth = { viewModel.reAuthenticateWithNextcloud() },
-                onCancelReAuth = { viewModel.cancelReAuth() }
+                onCancelReAuth = { viewModel.cancelReAuth() },
+                certificateSection = {
+                    FilesSettingsSection(account, viewModel)
+                    ServerCertificateSection(account, viewModel)
+                }
             )
         }
     }
@@ -130,7 +134,8 @@ private fun AccountSettingsContent(
     onRestoreBackup: suspend (String) -> com.davy.domain.manager.BackupRestoreManager.RestoreResult,
     onTestCredentials: (String, String, String) -> Unit,
     onReAuth: () -> Unit,
-    onCancelReAuth: () -> Unit
+    onCancelReAuth: () -> Unit,
+    certificateSection: @Composable () -> Unit = {}
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { context.getSharedPreferences("sync_config_${account.id}", android.content.Context.MODE_PRIVATE) }
@@ -582,7 +587,9 @@ private fun AccountSettingsContent(
         }
         
         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-        
+
+        certificateSection()
+
         // Sync Settings Section
         Text(
             text = stringResource(id = com.davy.R.string.settings_sync_title),
@@ -1549,4 +1556,131 @@ private fun eventAgeLabel(days: Int): String {
         730 -> pluralStringResource(id = com.davy.R.plurals.duration_years, count = 2, 2)
         else -> pluralStringResource(id = com.davy.R.plurals.duration_days, count = days, days)
     }
+}
+
+/** Files switch with Nextcloud discovery and a URL field for other servers (spec R2, R3). */
+@Composable
+private fun FilesSettingsSection(
+    account: com.davy.domain.model.Account,
+    viewModel: AccountDetailViewModel
+) {
+    val setup by viewModel.filesSetup.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    Text(
+        text = stringResource(id = com.davy.R.string.files_section_title),
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+    )
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = stringResource(id = com.davy.R.string.files_enable), style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = stringResource(id = com.davy.R.string.files_enable_description),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = account.filesEnabled,
+            onCheckedChange = viewModel::setFilesEnabled,
+            enabled = setup != com.davy.ui.viewmodels.FilesSetupState.Checking
+        )
+    }
+    when (val state = setup) {
+        com.davy.ui.viewmodels.FilesSetupState.Checking -> {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+            Text(text = stringResource(id = com.davy.R.string.files_checking), style = MaterialTheme.typography.bodySmall)
+        }
+        is com.davy.ui.viewmodels.FilesSetupState.NeedsUrl -> {
+            var url by remember(account.id) { mutableStateOf(account.filesUrl ?: account.serverUrl) }
+            Text(
+                text = stringResource(id = com.davy.R.string.files_url_needed),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(vertical = 8.dp)
+            )
+            OutlinedTextField(
+                value = url,
+                onValueChange = { url = it },
+                label = { Text(stringResource(id = com.davy.R.string.files_webdav_url)) },
+                singleLine = true,
+                isError = state.reason != null,
+                supportingText = state.reason?.let { reason -> { Text(filesUrlMessage(context, reason)) } },
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Button(onClick = { viewModel.saveFilesUrl(url) }) {
+                Text(stringResource(id = com.davy.R.string.files_url_check))
+            }
+        }
+        com.davy.ui.viewmodels.FilesSetupState.Idle -> {
+            val filesUrl = account.filesUrl
+            if (account.filesEnabled && filesUrl != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = filesUrl,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = viewModel::requestFilesUrl) {
+                        Text(stringResource(id = com.davy.R.string.edit))
+                    }
+                }
+            }
+        }
+    }
+    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+}
+
+/** Trust state of the server certificate, with the check and the trust-on-first-use dialog. */
+@Composable
+private fun ServerCertificateSection(
+    account: com.davy.domain.model.Account,
+    viewModel: AccountDetailViewModel
+) {
+    val prompt by viewModel.certificatePrompt.collectAsStateWithLifecycle()
+    val check by viewModel.certificateCheck.collectAsStateWithLifecycle()
+    prompt?.let {
+        com.davy.ui.components.CertificateTrustDialog(
+            prompt = it,
+            onTrust = viewModel::trustServerCertificate,
+            onReject = viewModel::rejectServerCertificate
+        )
+    }
+    Text(
+        text = stringResource(id = com.davy.R.string.certificate_section_title),
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+    )
+    Spacer(modifier = Modifier.height(8.dp))
+    val fingerprint = account.certificateFingerprint
+    Text(
+        text = if (fingerprint != null) stringResource(id = com.davy.R.string.certificate_pinned, fingerprint)
+        else stringResource(id = com.davy.R.string.certificate_system),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    check?.let { result ->
+        Text(
+            text = when (result) {
+                com.davy.ui.viewmodels.CertificateCheckResult.Trusted -> stringResource(id = com.davy.R.string.certificate_check_ok)
+                is com.davy.ui.viewmodels.CertificateCheckResult.Failed -> stringResource(id = com.davy.R.string.certificate_check_failed, result.reason)
+            },
+            style = MaterialTheme.typography.bodySmall
+        )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { viewModel.clearCertificateCheck(); viewModel.checkServerCertificate() }) {
+            Text(stringResource(id = com.davy.R.string.certificate_check))
+        }
+        if (fingerprint != null) {
+            TextButton(onClick = viewModel::removeCertificatePin) {
+                Text(stringResource(id = com.davy.R.string.certificate_remove_pin))
+            }
+        }
+    }
+    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 }

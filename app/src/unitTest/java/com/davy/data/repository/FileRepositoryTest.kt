@@ -1,0 +1,681 @@
+package com.davy.data.repository
+
+import com.davy.data.local.dao.FileDao
+import com.davy.data.local.entity.FileEntryEntity
+import com.davy.data.local.entity.FileLocalEntity
+import com.davy.data.local.entity.FilePinEntity
+import com.davy.data.remote.webdav.DavAuth
+import com.davy.data.remote.webdav.WebDavFileClient
+import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
+
+class FileRepositoryTest {
+
+    private lateinit var server: MockWebServer
+    private lateinit var dao: FakeFileDao
+    private lateinit var clock: MutableClock
+    @TempDir lateinit var tmp: File
+
+    @BeforeEach
+    fun setUp() {
+        server = MockWebServer().apply { start() }
+        dao = FakeFileDao()
+        // 2026-12-07 23:05 UTC
+        clock = MutableClock(Instant.parse("2026-12-07T23:05:00Z"))
+    }
+
+    @AfterEach
+    fun tearDown() = server.shutdown()
+
+    private fun repo(basePath: String = "/dav/", chunkThreshold: Long = 10L * 1024 * 1024): FileRepository {
+        val account = FilesAccount(1, "Test", server.url(basePath), DavAuth("alice", "secret"))
+        val source = object : FilesAccountSource {
+            override suspend fun get(accountId: Long) = account.takeIf { accountId == 1L }
+            override suspend fun all() = listOf(account)
+        }
+        val dirs = FileCacheDirs(File(tmp, "cache"), File(tmp, "pins"), File(tmp, "uploads"))
+        return FileRepository(dao, source, WebDavFileClient(OkHttpClient()), dirs, clock, chunkThreshold, chunkSize = 10)
+    }
+
+    private fun multistatus(vararg items: String) = MockResponse().setResponseCode(207)
+        .setHeader("Content-Type", "application/xml; charset=utf-8")
+        .setBody("""<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${items.joinToString("")}</d:multistatus>""")
+
+    private fun dir(href: String, etag: String = "\"d\"") =
+        """<d:response><d:href>$href</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>$etag</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
+
+    private fun file(href: String, etag: String, size: Long = 4) =
+        """<d:response><d:href>$href</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>$size</d:getcontentlength><d:getetag>$etag</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
+
+    @Test
+    fun `refresh stores children, finds the folder by path not by order, and makes the listing fresh`() = runTest {
+        val repo = repo()
+        assertThat(repo.listChildren(1, "docs").needsRefresh).isTrue()
+        // Self entry deliberately not first, and percent-encoded differently.
+        server.enqueue(multistatus(file("/dav/docs/b%20file.txt", "\"b1\""), dir("/dav/docs/"), dir("/dav/docs/Zeta/")))
+
+        val children = repo.refreshChildren(1, "docs")
+
+        assertThat(children.map { it.path }).containsExactly("docs/Zeta", "docs/b file.txt").inOrder()
+        val listing = repo.listChildren(1, "docs")
+        assertThat(listing.needsRefresh).isFalse()
+        assertThat(listing.children).hasSize(2)
+        val request = server.takeRequest()
+        assertThat(request.method).isEqualTo("PROPFIND")
+        assertThat(request.getHeader("Depth")).isEqualTo("1")
+        assertThat(request.path).isEqualTo("/dav/docs/")
+
+        clock.advance(61_000)
+        assertThat(repo.listChildren(1, "docs").needsRefresh).isTrue()
+    }
+
+    @Test
+    fun `a failed refresh is not retried within 60 s and reports its error`() = runTest {
+        val repo = repo()
+        server.enqueue(MockResponse().setResponseCode(503))
+
+        assertThrows<Exception> { repo.refreshChildren(1, "docs") }
+
+        val listing = repo.listChildren(1, "docs")
+        assertThat(listing.needsRefresh).isFalse()
+        assertThat(listing.lastError).contains("503")
+        clock.advance(61_000)
+        assertThat(repo.listChildren(1, "docs").needsRefresh).isTrue()
+    }
+
+    @Test
+    fun `create file picks a numbered name when the name exists`() = runTest {
+        val repo = repo()
+        server.enqueue(multistatus(file("/dav/docs/a.txt", "\"x\"")))
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setResponseCode(201))
+
+        val path = repo.createFile(1, "docs", "a.txt")
+
+        assertThat(path).isEqualTo("docs/a (2).txt")
+        server.takeRequest()
+        server.takeRequest()
+        val put = server.takeRequest()
+        assertThat(put.method).isEqualTo("PUT")
+        assertThat(put.path).isEqualTo("/dav/docs/a%20(2).txt")
+        assertThat(put.getHeader("If-None-Match")).isEqualTo("*")
+    }
+
+    @Test
+    fun `create folder retries with a number on 405`() = runTest {
+        val repo = repo()
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setResponseCode(201))
+
+        assertThat(repo.createFolder(1, "", "New")).isEqualTo("New (2)")
+    }
+
+    @Test
+    fun `upload with a stale etag writes a conflict copy next to the file`() = runTest {
+        val repo = repo()
+        val source = File(tmp, "src.pdf").apply { writeText("data") }
+        server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"c1\""))
+
+        val result = repo.upload(1, "docs/Bericht.final.pdf", source, expectedEtag = "\"old\"")
+
+        assertThat(result.conflict).isTrue()
+        assertThat(result.path).isEqualTo("docs/Bericht.final (conflict 2026-12-07 2305).pdf")
+        assertThat(result.etag).isEqualTo("\"c1\"")
+        assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"old\"")
+        val copy = server.takeRequest()
+        assertThat(copy.getHeader("If-None-Match")).isEqualTo("*")
+        assertThat(copy.body.readUtf8()).isEqualTo("data")
+    }
+
+    @Test
+    fun `a second save from the same base etag follows our own first upload instead of conflicting`() = runTest {
+        val repo = repo()
+        val source = File(tmp, "s.txt").apply { writeText("v1") }
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n1\""))
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n2\""))
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n3\""))
+
+        repo.upload(1, "s.txt", source, expectedEtag = "\"base\"")
+        val second = repo.upload(1, "s.txt", source, expectedEtag = "\"base\"")
+        repo.upload(1, "s.txt", source, expectedEtag = "\"n1\"")
+
+        assertThat(second.conflict).isFalse()
+        assertThat(List(3) { server.takeRequest().getHeader("If-Match") })
+            .containsExactly("\"base\"", "\"n1\"", "\"n2\"").inOrder()
+    }
+
+    @Test
+    fun `range read returns bytes on 206 and keeps the whole file when the server ignores Range`() = runTest {
+        val repo = repo()
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 2-3/10").setBody("cd"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("abcdefghij"))
+
+        val partial = repo.readRange(1, "f.bin", 2L..3L, "\"e\"")
+        val full = repo.readRange(1, "f.bin", 4L..5L, "\"e\"")
+
+        assertThat((partial as RangeRead.Bytes).bytes.decodeToString()).isEqualTo("cd")
+        val file = (full as RangeRead.Full).file
+        assertThat(file.readText()).isEqualTo("abcdefghij")
+        assertThat(dao.getLocal(1, "f.bin")!!.etag).isEqualTo("\"e\"")
+        val first = server.takeRequest()
+        assertThat(first.getHeader("Range")).isEqualTo("bytes=2-3")
+        assertThat(first.getHeader("If-Match")).isEqualTo("\"e\"")
+    }
+
+    @Test
+    fun `adopting an upload makes it the cached copy, or drops a stale copy when the etag is unknown`() = runTest {
+        val repo = repo()
+        val uploaded = File(tmp, "u1").apply { writeText("new") }
+        val copy = repo.adoptUpload(1, "a.txt", "\"n\"", uploaded)
+        assertThat(copy!!.readText()).isEqualTo("new")
+        assertThat(uploaded.exists()).isFalse()
+        assertThat(repo.cachedFile(1, "a.txt", "\"n\"")).isEqualTo(copy)
+
+        val again = File(tmp, "u2").apply { writeText("newer") }
+        assertThat(repo.adoptUpload(1, "a.txt", null, again)).isNull()
+        assertThat(dao.getLocal(1, "a.txt")).isNull()
+        assertThat(copy.exists()).isFalse()
+        assertThat(again.exists()).isFalse()
+    }
+
+    @Test
+    fun `an older upload finishing late does not replace a newer pending save`() = runTest {
+        val repo = repo()
+        val first = File(tmp, "first").apply { writeText("v1") }
+        val second = File(tmp, "second").apply { writeText("v2") }
+        repo.recordPendingUpload(1, "a.txt", "\"base\"", first)
+        repo.recordPendingUpload(1, "a.txt", "\"base\"", second)
+        assertThat(first.exists()).isFalse()
+
+        // The first upload's file is gone; a late adopt of any other file must keep the newer save.
+        val late = File(tmp, "late").apply { writeText("v1") }
+        assertThat(repo.adoptUpload(1, "a.txt", "\"n1\"", late)).isNull()
+
+        val local = dao.getLocal(1, "a.txt")!!
+        assertThat(local.dirty).isTrue()
+        assertThat(local.localPath).isEqualTo(second.path)
+        assertThat(repo.cachedFile(1, "a.txt", "\"whatever\"")!!.readText()).isEqualTo("v2")
+        assertThat(late.exists()).isFalse()
+    }
+
+    @Test
+    fun `a conflict upload clears the pending record of the original path`() = runTest {
+        val repo = repo()
+        val pending = File(tmp, "pending").apply { writeText("mine") }
+        repo.recordPendingUpload(1, "a.txt", "\"base\"", pending)
+
+        val copy = repo.adoptUpload(1, "a (conflict).txt", "\"c\"", pending, originalPath = "a.txt")
+
+        assertThat(dao.getLocal(1, "a.txt")).isNull()
+        assertThat(copy!!.readText()).isEqualTo("mine")
+        assertThat(dao.getLocal(1, "a (conflict).txt")!!.dirty).isFalse()
+    }
+
+    @Test
+    fun `upload above the threshold on Nextcloud uses chunks below the uploads folder`() = runTest {
+        val repo = repo(basePath = "/remote.php/dav/files/alice/", chunkThreshold = 10)
+        val source = File(tmp, "big.bin").apply { writeBytes(ByteArray(25) { it.toByte() }) }
+        server.enqueue(MockResponse().setResponseCode(404)) // precondition: new file
+        server.enqueue(MockResponse().setResponseCode(201)) // MKCOL
+        repeat(3) { server.enqueue(MockResponse().setResponseCode(201)) }
+        server.enqueue(MockResponse().setResponseCode(404)) // precondition again
+        server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"big\""))
+
+        val result = repo.upload(1, "big.bin", source, expectedEtag = null)
+
+        assertThat(result.etag).isEqualTo("\"big\"")
+        val requests = List(7) { server.takeRequest() }
+        assertThat(requests.map { it.method }).containsExactly("PROPFIND", "MKCOL", "PUT", "PUT", "PUT", "PROPFIND", "MOVE").inOrder()
+        assertThat(requests[1].path).startsWith("/remote.php/dav/uploads/alice/davy-")
+        assertThat(requests[6].getHeader("Destination")).endsWith("/remote.php/dav/files/alice/big.bin")
+    }
+
+    @Test
+    fun `rename moves local copies and pins with the folder`() = runTest {
+        val repo = repo()
+        dao.upsertEntries(listOf(FileEntryEntity(accountId = 1, path = "docs", parentPath = "", name = "docs", isDir = true)))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/a.txt", etag = "\"a\"", localPath = "x", size = 1, dirty = true))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs2/keep.txt", localPath = "y", size = 1))
+        dao.upsertPin(FilePinEntity(accountId = 1, path = "docs", isDir = true))
+        server.enqueue(MockResponse().setResponseCode(201))
+
+        val newPath = repo.rename(1, "docs", "papers")
+
+        assertThat(newPath).isEqualTo("papers")
+        val move = server.takeRequest()
+        assertThat(move.method).isEqualTo("MOVE")
+        assertThat(move.path).isEqualTo("/dav/docs/")
+        assertThat(move.getHeader("Destination")).isEqualTo(server.url("/dav/papers/").toString())
+        assertThat(move.getHeader("Overwrite")).isEqualTo("F")
+        assertThat(dao.getLocal(1, "papers/a.txt")!!.dirty).isTrue()
+        assertThat(dao.getLocal(1, "docs2/keep.txt")).isNotNull()
+        assertThat(dao.getPins(1).map { it.path }).containsExactly("papers")
+        assertThat(dao.getEntry(1, "docs")).isNull()
+    }
+
+    @Test
+    fun `move onto an existing name fails with a name clash`() = runTest {
+        val repo = repo()
+        server.enqueue(MockResponse().setResponseCode(412))
+
+        val e = assertThrows<NameClashException> { repo.move(1, "a.txt", "docs") }
+        assertThat(e.name).isEqualTo("a.txt")
+    }
+
+    @Test
+    fun `delete removes entries, local files and pins, and treats 404 as done`() = runTest {
+        val repo = repo()
+        val local = File(tmp, "copy").apply { writeText("x") }
+        dao.upsertEntries(listOf(FileEntryEntity(accountId = 1, path = "docs/a.txt", parentPath = "docs", name = "a.txt", isDir = false)))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/a.txt", localPath = local.path, size = 1))
+        dao.upsertPin(FilePinEntity(accountId = 1, path = "docs/a.txt", isDir = false))
+        server.enqueue(MockResponse().setResponseCode(404))
+
+        repo.delete(1, "docs/a.txt")
+
+        assertThat(dao.getEntry(1, "docs/a.txt")).isNull()
+        assertThat(dao.getLocal(1, "docs/a.txt")).isNull()
+        assertThat(dao.getPins(1)).isEmpty()
+        assertThat(local.exists()).isFalse()
+    }
+
+    @Test
+    fun `eviction deletes the least recently used unpinned copies down to the limit`() = runTest {
+        val repo = repo()
+        val files = (1..3).map { i ->
+            File(tmp, "c$i").apply { writeText("x") }.also {
+                dao.upsertLocal(FileLocalEntity(accountId = 1, path = "f$i", localPath = it.path, size = 400, lastAccess = i.toLong()))
+            }
+        }
+        val pinned = File(tmp, "p").apply { writeText("x") }
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "pinned", localPath = pinned.path, size = 5000, pinned = true, lastAccess = 0))
+
+        val evicted = repo.evict(limitBytes = 1000)
+
+        assertThat(evicted).isEqualTo(1)
+        assertThat(files.map { it.exists() }).containsExactly(false, true, true).inOrder()
+        assertThat(pinned.exists()).isTrue()
+        assertThat(dao.getLocal(1, "f1")).isNull()
+    }
+
+    @Test
+    fun `download stores the copy under the PROPFIND etag and revalidates at most once per minute`() = runTest {
+        val repo = repo()
+        server.enqueue(multistatus(file("/dav/a.txt", "\"e1\"")))
+        server.enqueue(MockResponse().setBody("abcd").setHeader("ETag", "\"e1-gzip\""))
+
+        val copy = repo.download(1, "a.txt")
+
+        assertThat(copy.readText()).isEqualTo("abcd")
+        assertThat(dao.getLocal(1, "a.txt")!!.etag).isEqualTo("\"e1\"")
+        assertThat(repo.cachedFile(1, "a.txt", "\"e1\"")).isEqualTo(copy)
+        assertThat(repo.cachedFile(1, "a.txt", "\"e2\"")).isNull()
+        server.takeRequest()
+        assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"e1\"")
+
+        // Within 60 s no second PROPFIND.
+        assertThat(repo.revalidate(1, "a.txt")!!.etag).isEqualTo("\"e1\"")
+        assertThat(server.requestCount).isEqualTo(2)
+    }
+
+    private fun route(routes: Map<String, MockResponse>) {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) =
+                routes["${request.method} ${request.path}"] ?: MockResponse().setResponseCode(404)
+        }
+    }
+
+    @Test
+    fun `pinned folder sync downloads new files, keeps matching copies and drops files removed on the server`() = runTest {
+        val repo = repo()
+        val pins = File(tmp, "pins/1").apply { mkdirs() }
+        dao.upsertPin(FilePinEntity(accountId = 1, path = "docs", isDir = true))
+        val keep = File(pins, "keep").apply { writeText("k") }
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/keep.txt", etag = "\"k\"", localPath = keep.path, size = 1, pinned = true))
+        val gone = File(pins, "gone").apply { writeText("g") }
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/gone.txt", etag = "\"g\"", localPath = gone.path, size = 1, pinned = true))
+        val edit = File(tmp, "uploads-edit").apply { writeText("e") }
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/edit.txt", etag = "\"old\"", localPath = edit.path, size = 1, pinned = true, dirty = true))
+        route(mapOf(
+            "PROPFIND /dav/docs/" to multistatus(dir("/dav/docs/"), file("/dav/docs/keep.txt", "\"k\""), file("/dav/docs/new.txt", "\"n\""), dir("/dav/docs/sub/")),
+            "GET /dav/docs/new.txt" to MockResponse().setBody("new!"),
+            "PROPFIND /dav/docs/sub/" to multistatus(dir("/dav/docs/sub/"), file("/dav/docs/sub/deep.txt", "\"d\"", 5)),
+            "GET /dav/docs/sub/deep.txt" to MockResponse().setBody("deep!")
+        ))
+
+        val result = repo.syncPins(1)
+
+        assertThat(result.downloaded).isEqualTo(2)
+        assertThat(result.removed).isEqualTo(1)
+        assertThat(result.dirty.map { it.path }).containsExactly("docs/edit.txt")
+        val new = dao.getLocal(1, "docs/new.txt")!!
+        assertThat(new.pinned).isTrue()
+        assertThat(new.etag).isEqualTo("\"n\"")
+        assertThat(new.localPath).startsWith(File(tmp, "pins").path)
+        assertThat(File(new.localPath).readText()).isEqualTo("new!")
+        assertThat(File(dao.getLocal(1, "docs/sub/deep.txt")!!.localPath).readText()).isEqualTo("deep!")
+        assertThat(dao.getLocal(1, "docs/gone.txt")).isNull()
+        assertThat(gone.exists()).isFalse()
+        assertThat(keep.exists()).isTrue()
+        assertThat(edit.exists()).isTrue()
+        // The listing is cached too, so the folder opens offline.
+        assertThat(dao.getChildren(1, "docs").map { it.name }).containsExactly("sub", "keep.txt", "new.txt").inOrder()
+        val requests = List(server.requestCount) { server.takeRequest() }.map { "${it.method} ${it.path}" }
+        assertThat(requests).doesNotContain("GET /dav/docs/keep.txt")
+    }
+
+    @Test
+    fun `a pinned file removed on the server loses its pin and copy`() = runTest {
+        val repo = repo()
+        val copy = File(tmp, "pinned-file").apply { writeText("x") }
+        dao.upsertPin(FilePinEntity(accountId = 1, path = "a.txt", isDir = false))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "a.txt", etag = "\"a\"", localPath = copy.path, size = 1, pinned = true))
+        route(emptyMap())
+
+        val result = repo.syncPins(1)
+
+        assertThat(result.removed).isEqualTo(1)
+        assertThat(dao.getPins(1)).isEmpty()
+        assertThat(copy.exists()).isFalse()
+    }
+
+    @Test
+    fun `pinning keeps existing copies out of eviction and unpinning returns them to the cache`() = runTest {
+        val repo = repo()
+        val cached = File(tmp, "cache/1/a").apply { parentFile!!.mkdirs(); writeText("x") }
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/a.txt", etag = "\"a\"", localPath = cached.path, size = 1))
+
+        repo.pin(1, "docs", isDir = true)
+
+        val pinned = dao.getLocal(1, "docs/a.txt")!!
+        assertThat(pinned.pinned).isTrue()
+        assertThat(pinned.localPath).startsWith(File(tmp, "pins").path)
+        assertThat(File(pinned.localPath).readText()).isEqualTo("x")
+        assertThat(cached.exists()).isFalse()
+        assertThat(repo.evict(limitBytes = 0)).isEqualTo(0)
+        assertThat(repo.isPinned(1, "docs/a.txt")).isTrue()
+
+        // A nested pin keeps the file pinned when the folder pin goes.
+        repo.pin(1, "docs/a.txt", isDir = false)
+        repo.unpin(1, "docs")
+        assertThat(dao.getLocal(1, "docs/a.txt")!!.pinned).isTrue()
+
+        repo.unpin(1, "docs/a.txt")
+        assertThat(dao.getLocal(1, "docs/a.txt")!!.pinned).isFalse()
+        assertThat(repo.evict(limitBytes = 0)).isEqualTo(1)
+        assertThat(server.requestCount).isEqualTo(0)
+    }
+
+    @Test
+    fun `clear cache deletes unpinned copies of one account and keeps unsent edits`() = runTest {
+        val repo = repo()
+        suspend fun local(account: Long, path: String, pinned: Boolean = false, dirty: Boolean = false) =
+            File(tmp, "l-$account-$path").apply { writeText("x") }.also {
+                dao.upsertLocal(FileLocalEntity(accountId = account, path = path, localPath = it.path, size = 1, pinned = pinned, dirty = dirty))
+            }
+        val plain = local(1, "plain")
+        val dirty = local(1, "dirty", dirty = true)
+        val pinned = local(1, "pinned", pinned = true)
+        val other = local(2, "plain")
+
+        assertThat(repo.clearCache(1)).isEqualTo(1)
+
+        assertThat(listOf(plain, dirty, pinned, other).map { it.exists() }).containsExactly(false, true, true, true).inOrder()
+    }
+
+    @Test
+    fun `file cleanup deletes the cache, pin and upload folders of removed accounts only`() = runTest {
+        val repo = repo()
+        val mine = listOf("cache", "pins", "uploads").map { File(tmp, "$it/1/f").apply { parentFile!!.mkdirs(); writeText("x") } }
+        val others = File(tmp, "cache/2/f").apply { parentFile!!.mkdirs(); writeText("x") }
+
+        assertThat(repo.deleteFilesExcept(setOf(2))).containsExactly(1L)
+
+        assertThat(mine.map { it.parentFile!!.exists() }).containsExactly(false, false, false)
+        assertThat(others.exists()).isTrue()
+    }
+
+    @Test
+    fun `folder size uses the server's folder size and walks the folder otherwise`() = runTest {
+        val repo = repo()
+        val sized = """<d:response><d:href>/dav/big/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><oc:size xmlns:oc="http://owncloud.org/ns">123</oc:size></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
+        route(mapOf(
+            "PROPFIND /dav/big/" to multistatus(sized),
+            "PROPFIND /dav/docs/" to multistatus(dir("/dav/docs/"), file("/dav/docs/a.txt", "\"a\"", 4), dir("/dav/docs/sub/")),
+            "PROPFIND /dav/docs/sub/" to multistatus(dir("/dav/docs/sub/"), file("/dav/docs/sub/b.txt", "\"b\"", 6))
+        ))
+        dao.upsertEntries(listOf(
+            FileEntryEntity(accountId = 1, path = "big", parentPath = "", name = "big", isDir = true),
+            FileEntryEntity(accountId = 1, path = "docs", parentPath = "", name = "docs", isDir = true)
+        ))
+
+        assertThat(repo.folderSize(1, "big")).isEqualTo(123)
+        assertThat(repo.folderSize(1, "docs")).isEqualTo(10)
+    }
+
+    private val ncFiles = "/nc/remote.php/dav/files/alice/Work/"
+
+    private fun ocs(data: String) = MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json")
+        .setBody("""{"ocs":{"meta":{"status":"ok","statuscode":200,"message":"OK"},"data":$data}}""")
+
+    private val link = """{"id":"1","share_type":3,"permissions":17,"url":"https:\/\/cloud.example\/s\/abc","password":null}"""
+
+    @Test
+    fun `an existing public link is reused and a new one is created with the home path`() = runTest {
+        val repo = repo(ncFiles)
+        server.enqueue(ocs("[$link]"))
+        server.enqueue(ocs("[]"))
+        server.enqueue(ocs(link.replace("abc", "new")))
+
+        assertThat(repo.existingPublicLink(1, "Docs/a b.pdf")).isEqualTo("https://cloud.example/s/abc")
+        assertThat(repo.existingPublicLink(1, "Docs/c.pdf")).isNull()
+        assertThat(repo.createPublicLink(1, "Docs/c.pdf", password = null, expireDate = null)).isEqualTo("https://cloud.example/s/new")
+
+        val get = server.takeRequest()
+        assertThat(get.requestUrl!!.encodedPath).isEqualTo("/nc/ocs/v2.php/apps/files_sharing/api/v1/shares")
+        assertThat(get.requestUrl!!.queryParameter("path")).isEqualTo("/Work/Docs/a b.pdf")
+        server.takeRequest()
+        assertThat(server.takeRequest().body.readUtf8()).contains("path=%2FWork%2FDocs%2Fc.pdf")
+    }
+
+    @Test
+    fun `share links need nextcloud`() = runTest {
+        val repo = repo()
+
+        assertThat(repo.isNextcloud(1)).isFalse()
+        assertThrows<java.io.IOException> { repo.existingPublicLink(1, "a.txt") }
+        assertThat(repo(ncFiles).isNextcloud(1)).isTrue()
+    }
+
+    @Test
+    fun `search support is checked on the nextcloud dav root once and cached`() = runTest {
+        val repo = repo(ncFiles)
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("DASL", "<DAV:basicsearch>"))
+
+        assertThat(repo.knownSearchSupport(1)).isNull()
+        assertThat(repo.checkSearchSupport(1)).isTrue()
+        assertThat(repo.checkSearchSupport(1)).isTrue()
+
+        assertThat(repo.knownSearchSupport(1)).isTrue()
+        assertThat(server.requestCount).isEqualTo(1)
+        val options = server.takeRequest()
+        assertThat(options.method).isEqualTo("OPTIONS")
+        assertThat(options.path).isEqualTo("/nc/remote.php/dav/")
+    }
+
+    @Test
+    fun `other servers are checked on the files url, a missing DASL header is cached, a failure is not`() = runTest {
+        val repo = repo()
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setResponseCode(200))
+
+        assertThrows<java.io.IOException> { repo.checkSearchSupport(1) }
+        assertThat(repo.knownSearchSupport(1)).isNull()
+        assertThat(repo.checkSearchSupport(1)).isFalse()
+        assertThat(repo.checkSearchSupport(1)).isFalse()
+
+        assertThat(server.requestCount).isEqualTo(2)
+        assertThat(server.takeRequest().path).isEqualTo("/dav/")
+    }
+
+    @Test
+    fun `search runs below the files url and maps hits to paths without the scope root`() = runTest {
+        val repo = repo(ncFiles)
+        server.enqueue(multistatus(
+            dir("/nc/remote.php/dav/files/alice/Work/"),
+            dir("/nc/remote.php/dav/files/alice/Work/Bilder/"),
+            file("/nc/remote.php/dav/files/alice/Work/Docs/Bild%201.jpg", "\"b\""),
+            file("/nc/remote.php/dav/files/alice/Other/Bild.jpg", "\"o\"")
+        ))
+
+        val hits = repo.search(1, "bild")
+
+        assertThat(hits.map { it.path }).containsExactly("Bilder", "Docs/Bild 1.jpg")
+        assertThat(hits.first { it.path == "Docs/Bild 1.jpg" }.parentPath).isEqualTo("Docs")
+        val request = server.takeRequest()
+        assertThat(request.method).isEqualTo("SEARCH")
+        assertThat(request.path).isEqualTo("/nc/remote.php/dav/")
+        assertThat(request.body.readUtf8()).contains("<d:href>/files/alice/Work</d:href>")
+    }
+
+    @Test
+    fun `nextcloud thumbnails come from the preview endpoint, are kept on disk and a 404 is remembered`() = runTest {
+        val repo = repo(ncFiles)
+        dao.upsertEntries(listOf(
+            FileEntryEntity(accountId = 1, path = "a.jpg", parentPath = "", name = "a.jpg", isDir = false, mimeType = "image/jpeg", etag = "\"1\"", fileId = "18"),
+            FileEntryEntity(accountId = 1, path = "b.pdf", parentPath = "", name = "b.pdf", isDir = false, mimeType = "application/pdf", etag = "\"2\"", fileId = "11")
+        ))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("JPEG"))
+        server.enqueue(MockResponse().setResponseCode(404))
+
+        val thumb = repo.thumbnail(1, "a.jpg", 256)!!
+        assertThat(thumb.readText()).isEqualTo("JPEG")
+        assertThat(repo.thumbnail(1, "a.jpg", 256)).isEqualTo(thumb)
+        assertThat(repo.thumbnail(1, "b.pdf", 256)).isNull()
+        assertThat(repo.thumbnail(1, "b.pdf", 256)).isNull()
+
+        assertThat(server.requestCount).isEqualTo(2)
+        assertThat(server.takeRequest().requestUrl!!.queryParameter("fileId")).isEqualTo("18")
+        // Thumbnails go with the cache.
+        repo.clearCache(1)
+        assertThat(thumb.exists()).isFalse()
+    }
+
+    @Test
+    fun `other servers only get thumbnails of local image copies, without a request`() = runTest {
+        val repo = repo()
+        val photo = File(tmp, "photo").apply { writeText("img") }
+        dao.upsertEntries(listOf(
+            FileEntryEntity(accountId = 1, path = "a.jpg", parentPath = "", name = "a.jpg", isDir = false, mimeType = "image/jpeg", etag = "\"1\""),
+            FileEntryEntity(accountId = 1, path = "b.jpg", parentPath = "", name = "b.jpg", isDir = false, mimeType = "image/jpeg", etag = "\"2\"")
+        ))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "a.jpg", etag = "\"1\"", localPath = photo.path, size = 3))
+
+        assertThat(repo.thumbnail(1, "a.jpg", 256)).isEqualTo(photo)
+        assertThat(repo.thumbnail(1, "b.jpg", 256)).isNull()
+        assertThat(repo.thumbnailPaths(1, dao.getChildren(1, ""))).containsExactly("a.jpg")
+        assertThat(server.requestCount).isEqualTo(0)
+    }
+
+    @Test
+    fun `nextcloud offers thumbnails for previewable types with a file id`() = runTest {
+        val repo = repo(ncFiles)
+        fun entry(name: String, mime: String?, fileId: String? = "1", isDir: Boolean = false) =
+            FileEntryEntity(accountId = 1, path = name, parentPath = "", name = name, isDir = isDir, mimeType = mime, fileId = fileId)
+        val entries = listOf(
+            entry("a.jpg", "image/jpeg"), entry("v.mp4", "video/mp4"), entry("r.md", "text/markdown"),
+            entry("d.pdf", "application/pdf"), entry("z.zip", "application/zip"),
+            entry("n.png", "image/png", fileId = null), entry("Photos", null, isDir = true)
+        )
+
+        assertThat(repo.thumbnailPaths(1, entries)).containsExactly("a.jpg", "v.mp4", "r.md", "d.pdf")
+    }
+}
+
+private class MutableClock(private var now: Instant) : Clock() {
+    fun advance(ms: Long) { now = now.plusMillis(ms) }
+    override fun getZone(): ZoneId = ZoneOffset.UTC
+    override fun withZone(zone: ZoneId?): Clock = this
+    override fun instant(): Instant = now
+}
+
+/** In-memory FileDao. Upserts behave like Room's but fail loudly where Room would silently write nothing. */
+private class FakeFileDao : FileDao {
+    private val entries = mutableListOf<FileEntryEntity>()
+    private val locals = mutableListOf<FileLocalEntity>()
+    private val pins = mutableListOf<FilePinEntity>()
+    private var nextId = 1L
+
+    private fun <T> upsert(list: MutableList<T>, row: T, id: (T) -> Long, key: (T) -> Pair<Long, String>, withId: (T, Long) -> T): Long {
+        val clash = list.indexOfFirst { key(it) == key(row) }
+        if (id(row) == 0L) {
+            check(clash < 0) { "upsert with id 0 for existing ${key(row)}: Room would write nothing" }
+            val newId = nextId++
+            list += withId(row, newId)
+            return newId
+        }
+        val index = list.indexOfFirst { id(it) == id(row) }
+        check(clash < 0 || clash == index) { "unique clash on ${key(row)}" }
+        if (index >= 0) list[index] = row else list += row
+        return -1
+    }
+
+    private fun under(path: String, root: String) = path == root || path.startsWith("$root/")
+    private fun moved(path: String, old: String, new: String) = if (under(path, old)) new + path.substring(old.length) else path
+
+    override suspend fun getEntry(accountId: Long, path: String) = entries.firstOrNull { it.accountId == accountId && it.path == path }
+    override suspend fun getChildren(accountId: Long, parentPath: String) = entries
+        .filter { it.accountId == accountId && it.parentPath == parentPath && it.path != "" }
+        .sortedWith(compareBy<FileEntryEntity> { !it.isDir }.thenBy { it.name.lowercase() })
+    override suspend fun upsertEntries(entries: List<FileEntryEntity>) {
+        entries.forEach { upsert(this.entries, it, { e -> e.id }, { e -> e.accountId to e.path }, { e, id -> e.copy(id = id) }) }
+    }
+    override suspend fun setChildrenFetchedAt(accountId: Long, path: String, fetchedAt: Long?) {
+        entries.replaceAll { if (it.accountId == accountId && it.path == path) it.copy(childrenFetchedAt = fetchedAt) else it }
+    }
+    override suspend fun deleteEntrySubtree(accountId: Long, path: String) { entries.removeAll { it.accountId == accountId && under(it.path, path) } }
+
+    override suspend fun getLocal(accountId: Long, path: String) = locals.firstOrNull { it.accountId == accountId && it.path == path }
+    override suspend fun upsertLocal(local: FileLocalEntity) = upsert(locals, local, { it.id }, { it.accountId to it.path }, { e, id -> e.copy(id = id) })
+    override suspend fun deleteLocal(id: Long) { locals.removeAll { it.id == id } }
+    override suspend fun getLocalSubtree(accountId: Long, path: String) = locals.filter { it.accountId == accountId && under(it.path, path) }
+    override suspend fun getUnpinnedByAge() = locals.filter { !it.pinned }.sortedBy { it.lastAccess }
+    override suspend fun unpinnedSize() = locals.filter { !it.pinned }.sumOf { it.size }
+    override fun unpinnedSizeFlow(accountId: Long): Flow<Long> = flowOf(locals.filter { !it.pinned && it.accountId == accountId }.sumOf { it.size })
+    override fun pinnedSizeFlow(accountId: Long): Flow<Long> = flowOf(locals.filter { it.pinned && it.accountId == accountId }.sumOf { it.size })
+    override suspend fun getDirty(accountId: Long) = locals.filter { it.dirty && it.accountId == accountId }
+    override suspend fun touchLocal(id: Long, time: Long) { locals.replaceAll { if (it.id == id) it.copy(lastAccess = time) else it } }
+    override suspend fun moveLocalSubtree(accountId: Long, oldPath: String, newPath: String) {
+        locals.replaceAll { if (it.accountId == accountId) it.copy(path = moved(it.path, oldPath, newPath)) else it }
+    }
+
+    override suspend fun getPins(accountId: Long) = pins.filter { it.accountId == accountId }.sortedBy { it.path }
+    override suspend fun getPin(accountId: Long, path: String) = pins.firstOrNull { it.accountId == accountId && it.path == path }
+    override fun getPinsFlow(accountId: Long): Flow<List<FilePinEntity>> = flowOf(pins.filter { it.accountId == accountId })
+    override suspend fun upsertPin(pin: FilePinEntity) = upsert(pins, pin, { it.id }, { it.accountId to it.path }, { e, id -> e.copy(id = id) })
+    override suspend fun deletePin(accountId: Long, path: String) { pins.removeAll { it.accountId == accountId && it.path == path } }
+    override suspend fun deletePinSubtree(accountId: Long, path: String) { pins.removeAll { it.accountId == accountId && under(it.path, path) } }
+    override suspend fun movePinSubtree(accountId: Long, oldPath: String, newPath: String) {
+        pins.replaceAll { if (it.accountId == accountId) it.copy(path = moved(it.path, oldPath, newPath)) else it }
+    }
+}

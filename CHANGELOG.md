@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - Unreleased
+
+<en-US>
+### Added
+- Files: your server files appear in the Android Files app. Browse, open, save, create, rename, move, copy and delete, on Nextcloud and any WebDAV server
+- Files-only accounts for WebDAV servers without calendars or contacts, such as a NAS share
+- A Files tab per account: keep files and folders offline, see how much space the cache and offline files use, set the cache limit and clear the cache
+- Offline files refresh with the account's sync interval, optionally only on Wi-Fi; a file saved without a connection uploads when the network returns
+- Nextcloud: thumbnails and search in the Files app, and "Copy public link" for files and folders. An existing read-only link is reused
+- Self-signed certificates: DAVy shows the certificate's SHA-256 and asks once. If a trusted certificate changes, sync stops and a notification shows the old and new fingerprint
+
+### Changed
+- A file saved while the server copy changed is uploaded as a conflict copy next to it, so nothing is lost
+- Large uploads to Nextcloud are sent in chunks
+
+### Fixed
+- Contacts with &, < or > in their details now show correctly. Contacts stored with the wrong text are downloaded again once
+- Changed contacts reach the right address when Nextcloud runs in a subfolder
+</en-US>
+
+<de-DE>
+### Neu
+- Dateien: Deine Serverdateien erscheinen in der Android-Dateien-App. Durchsuchen, öffnen, speichern, anlegen, umbenennen, verschieben, kopieren und löschen, auf Nextcloud und jedem WebDAV-Server
+- Konten nur für Dateien, für WebDAV-Server ohne Kalender oder Kontakte, zum Beispiel eine NAS-Freigabe
+- Ein Dateien-Tab pro Konto: Dateien und Ordner offline verfügbar halten, Speicherbedarf von Cache und Offline-Dateien sehen, Cache-Grenze festlegen und Cache leeren
+- Offline-Dateien werden im Sync-Intervall des Kontos aktualisiert, auf Wunsch nur über WLAN; eine ohne Verbindung gespeicherte Datei wird hochgeladen, sobald das Netz zurück ist
+- Nextcloud: Vorschaubilder und Suche in der Dateien-App sowie „Öffentlichen Link kopieren“ für Dateien und Ordner. Ein vorhandener schreibgeschützter Link wird wiederverwendet
+- Selbst signierte Zertifikate: DAVy zeigt den SHA-256 des Zertifikats und fragt einmal. Ändert sich ein vertrautes Zertifikat, stoppt die Synchronisierung und eine Benachrichtigung zeigt alten und neuen Fingerabdruck
+
+### Geändert
+- Eine Datei, deren Serverkopie sich inzwischen geändert hat, wird als Konfliktkopie daneben hochgeladen, damit nichts verloren geht
+- Große Uploads zu Nextcloud werden in Teilen gesendet
+
+### Behoben
+- Kontakte mit &, < oder > in ihren Angaben werden jetzt richtig angezeigt. Falsch gespeicherte Kontakte werden einmal neu geladen
+- Geänderte Kontakte gehen an die richtige Adresse, wenn Nextcloud in einem Unterordner läuft
+</de-DE>
+
 ## [1.2.1] - 2026-10-27
 
 <en-US>

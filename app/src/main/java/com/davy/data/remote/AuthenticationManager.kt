@@ -45,6 +45,8 @@ class AuthenticationManager @Inject constructor(
             serviceDiscovery.discoverServices(serverUrl, username, password)
         } catch (e: CloudflareBlockingException) {
             throw e  // Let Cloudflare blocking propagate without wrapping
+        } catch (e: com.davy.data.remote.tls.UntrustedCertificateException) {
+            throw e  // The caller offers to trust the certificate
         } catch (e: Exception) {
             throw AuthenticationException(
                 "Service discovery failed: ${e.message}",

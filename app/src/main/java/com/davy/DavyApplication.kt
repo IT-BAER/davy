@@ -45,6 +45,9 @@ class DavyApplication : Application(), Configuration.Provider {
     
     @Inject
     lateinit var workerFactory: HiltWorkerFactory
+
+    @Inject
+    lateinit var filesAccountWatcher: com.davy.files.FilesAccountWatcher
     
     override fun onCreate() {
         super.onCreate()
@@ -82,6 +85,7 @@ class DavyApplication : Application(), Configuration.Provider {
         
         // Create notification channels for error notifications
         NotificationHelper.createNotificationChannels(this)
+        filesAccountWatcher.start()
         
         // All initialization moved to AppInitializer (App Startup library)
         // See: MonitoringServicesInitializer, BackgroundSyncInitializer, AccountMigrationInitializer

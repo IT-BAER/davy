@@ -79,7 +79,7 @@ import com.davy.ui.theme.DavyOrange
 import com.davy.ui.theme.DavyBlue
 import kotlinx.coroutines.launch
 
-private enum class AccountDetailTabType { CalDav, CardDav, Tasks, WebCal }
+private enum class AccountDetailTabType { CalDav, CardDav, Tasks, WebCal, Files }
 
 private data class AccountDetailTabDescriptor(
     val type: AccountDetailTabType,
@@ -109,6 +109,18 @@ private val accountDetailTabs = listOf(
         icon = Icons.Default.CalendarMonth // Web calendar subscription icon
     )
 )
+
+private val filesTab = AccountDetailTabDescriptor(
+    type = AccountDetailTabType.Files,
+    title = "Files",
+    icon = Icons.Default.Folder
+)
+
+/** DAV tabs when the account has calendars, contacts or tasks; a Files tab when files are on (R19). */
+private fun tabsFor(account: Account?): List<AccountDetailTabDescriptor> = buildList {
+    if (account == null || account.hasSyncEnabled() || !account.filesEnabled) addAll(accountDetailTabs)
+    if (account?.filesEnabled == true) add(filesTab)
+}
 
 @Composable
 private fun rememberGradientBorderBrush(baseColor: Color): Brush {
@@ -329,16 +341,19 @@ fun AccountDetailScreen(
     val cardDavListState = rememberLazyListState()
     val tasksListState = rememberLazyListState()
     val webCalListState = rememberLazyListState()
+    val filesListState = rememberLazyListState()
 
-    val pagerState = rememberPagerState(pageCount = { accountDetailTabs.size })
-    
+    val tabs = tabsFor(uiState.account)
+    val pagerState = rememberPagerState(pageCount = { tabs.size })
+    val currentTab = tabs[pagerState.currentPage.coerceAtMost(tabs.lastIndex)]
+
     // Determine current tab item count for scroll behavior
-    val currentTabItemCount = when (pagerState.currentPage) {
-        0 -> uiState.calendars.size // CalDAV tab
-        1 -> uiState.addressBooks.size // CardDAV tab
-        2 -> uiState.taskLists.size // Tasks tab
-        3 -> uiState.webCalSubscriptions.size // WebCal tab
-        else -> 0
+    val currentTabItemCount = when (currentTab.type) {
+        AccountDetailTabType.CalDav -> uiState.calendars.size
+        AccountDetailTabType.CardDav -> uiState.addressBooks.size
+        AccountDetailTabType.Tasks -> uiState.taskLists.size
+        AccountDetailTabType.WebCal -> uiState.webCalSubscriptions.size
+        AccountDetailTabType.Files -> 0
     }
     
     // Use pinned scroll behavior (no collapse) when there are fewer than 5 items
@@ -381,12 +396,12 @@ fun AccountDetailScreen(
         }
     }
 
-    val currentTab = accountDetailTabs[pagerState.currentPage]
     val currentScrollState = when (currentTab.type) {
         AccountDetailTabType.CalDav -> calDavListState
         AccountDetailTabType.CardDav -> cardDavListState
         AccountDetailTabType.Tasks -> tasksListState
         AccountDetailTabType.WebCal -> webCalListState
+        AccountDetailTabType.Files -> filesListState
     }
     val showTabIcons = !currentScrollState.canScrollBackward
 
@@ -425,7 +440,7 @@ fun AccountDetailScreen(
                     IconButton(onClick = { onNavigateToSettings(accountId) }) {
                         Icon(Icons.Default.Settings, contentDescription = stringResource(id = R.string.content_description_settings))
                     }
-                    Box {
+                    if (currentTab.type != AccountDetailTabType.Files) Box {
                         IconButton(onClick = { showMenuDropdown = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = stringResource(id = R.string.content_description_menu))
                         }
@@ -542,6 +557,9 @@ fun AccountDetailScreen(
                                     )
                                 }
                                 
+                                // The Files tab keeps its actions in the tab itself.
+                                AccountDetailTabType.Files -> Unit
+
                                 AccountDetailTabType.Tasks -> {
                                     DropdownMenuItem(
                                         text = { Text(stringResource(id = R.string.sync_tasks)) },
@@ -580,12 +598,13 @@ fun AccountDetailScreen(
                     .padding(padding)
             ) {
                 TabRow(selectedTabIndex = pagerState.currentPage) {
-                accountDetailTabs.forEachIndexed { index, tab ->
+                tabs.forEachIndexed { index, tab ->
                     val tabTitle = when (tab.type) {
                         AccountDetailTabType.CalDav -> stringResource(id = R.string.caldav)
                         AccountDetailTabType.CardDav -> stringResource(id = R.string.carddav)
                         AccountDetailTabType.Tasks -> stringResource(id = R.string.tasks)
                         AccountDetailTabType.WebCal -> stringResource(id = R.string.webcal)
+                        AccountDetailTabType.Files -> stringResource(id = R.string.files_tab)
                     }
                     val iconContent: (@Composable () -> Unit)? = if (showTabIcons) {
                         { 
@@ -668,7 +687,7 @@ fun AccountDetailScreen(
                     .fillMaxWidth()
                     .weight(1f)
             ) { page ->
-                when (accountDetailTabs[page].type) {
+                when (tabs[page].type) {
                     AccountDetailTabType.CalDav -> CalDAVTabContent(
                         calendars = uiState.calendars,
                         viewModel = viewModel,
@@ -702,6 +721,11 @@ fun AccountDetailScreen(
                         isBusy = isBusy,
                         showAddWebCalDialog = showAddWebCalDialog,
                         onShowAddWebCalDialog = { showAddWebCalDialog = it }
+                    )
+
+                    AccountDetailTabType.Files -> FilesTabContent(
+                        accountId = accountId,
+                        listState = filesListState
                     )
                 }
             }
@@ -786,8 +810,8 @@ fun AccountDetailScreen(
                         Spacer(modifier = Modifier.height(12.dp))
                     }
 
-                    // Get Lists button (second/bottom position) - always visible
-                    ExtendedFloatingActionButton(
+                    // Get Lists button (second/bottom position); collections do not apply to files
+                    if (currentTab.type != AccountDetailTabType.Files) ExtendedFloatingActionButton(
                         modifier = Modifier.widthIn(min = 140.dp),
                         text = { Text(stringResource(id = R.string.sync_with_server)) },
                         icon = { 

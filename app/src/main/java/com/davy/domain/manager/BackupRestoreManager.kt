@@ -39,7 +39,8 @@ class BackupRestoreManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val accountRepository: AccountRepository,
     private val calendarRepository: CalendarRepository,
-    private val addressBookRepository: AddressBookRepository
+    private val addressBookRepository: AddressBookRepository,
+    private val fileDao: com.davy.data.local.dao.FileDao
 ) {
     
     companion object {
@@ -339,6 +340,17 @@ class BackupRestoreManager @Inject constructor(
             put("authType", account.authType.name)
             put("notes", account.notes ?: JSONObject.NULL)
             put("certificateFingerprint", account.certificateFingerprint ?: JSONObject.NULL)
+            put("filesEnabled", account.filesEnabled)
+            put("filesUrl", account.filesUrl ?: JSONObject.NULL)
+            put("filesPinsWifiOnly", account.filesPinsWifiOnly)
+            put("filePins", JSONArray().apply {
+                fileDao.getPins(account.id).forEach { pin ->
+                    put(JSONObject().apply {
+                        put("path", pin.path)
+                        put("isDir", pin.isDir)
+                    })
+                }
+            })
             
             // Export per-account sync settings
             put("syncSettings", exportAccountSyncSettings(account.id))
@@ -451,7 +463,10 @@ class BackupRestoreManager @Inject constructor(
                 notes = accountJson.optString("notes").takeIf { it != "null" },
                 certificateFingerprint = accountJson.optString("certificateFingerprint").takeIf { it != "null" },
                 createdAt = System.currentTimeMillis(),
-                lastAuthenticatedAt = null
+                lastAuthenticatedAt = null,
+                filesEnabled = accountJson.optBoolean("filesEnabled", false),
+                filesUrl = accountJson.optString("filesUrl").takeIf { it.isNotEmpty() && it != "null" },
+                filesPinsWifiOnly = accountJson.optBoolean("filesPinsWifiOnly", false)
             )
             
             // Save or update account (without password)
@@ -462,6 +477,22 @@ class BackupRestoreManager @Inject constructor(
                 accountRepository.insert(account)
             }
             
+            accountJson.optJSONArray("filePins")?.let { pins ->
+                for (i in 0 until pins.length()) {
+                    val pin = pins.getJSONObject(i)
+                    val path = pin.getString("path")
+                    val existingPinId = fileDao.getPins(accountId).find { it.path == path }?.id ?: 0
+                    fileDao.upsertPin(
+                        com.davy.data.local.entity.FilePinEntity(
+                            id = existingPinId,
+                            accountId = accountId,
+                            path = path,
+                            isDir = pin.optBoolean("isDir", false)
+                        )
+                    )
+                }
+            }
+
             // Import sync settings
             if (accountJson.has("syncSettings")) {
                 importAccountSyncSettings(accountId, accountJson.getJSONObject("syncSettings"), overwrite)

@@ -208,7 +208,12 @@ class SyncWorker @AssistedInject constructor(
             Timber.e("Account not found: $accountId")
             return
         }
-        
+        // Files-only accounts have no CalDAV/CardDAV; discovery would only probe and fail.
+        if (!account.hasSyncEnabled()) {
+            Timber.d("Account $accountId has no calendar, contacts or tasks: skipping DAV sync")
+            return
+        }
+
         when (syncType) {
             SYNC_TYPE_CALENDAR -> syncCalendars(account, calendarId, forceWebCal, pushOnly) // Pass push-only flag
             SYNC_TYPE_CONTACTS -> syncContacts(account, addressBookId, pushOnly)

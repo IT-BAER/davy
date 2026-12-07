@@ -9,6 +9,8 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
+import com.davy.data.remote.tls.CertificatePins
+import com.davy.data.remote.tls.TofuTls
 import okhttp3.logging.HttpLoggingInterceptor
 import okhttp3.Interceptor
 import android.net.TrafficStats
@@ -81,7 +83,8 @@ object NetworkModule {
     @Provides
     @Singleton
     fun provideOkHttpClient(
-        loggingInterceptor: HttpLoggingInterceptor
+        loggingInterceptor: HttpLoggingInterceptor,
+        certificatePins: CertificatePins
     ): OkHttpClient {
         Timber.d("Creating OkHttpClient")
         // Interceptor to tag sockets to avoid StrictMode's UntaggedSocketViolation noise
@@ -98,13 +101,15 @@ object NetworkModule {
             }
         }
 
-        return OkHttpClient.Builder()
+        val builder = OkHttpClient.Builder()
             .addInterceptor(trafficTaggingInterceptor)
+            .addInterceptor(certificatePins.notifyingInterceptor)
             .addInterceptor(loggingInterceptor)
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
-            .build()
+        // Self-signed servers the user accepted; CA-valid servers are unaffected.
+        return TofuTls.install(builder, certificatePins).build()
     }
     
     @Provides

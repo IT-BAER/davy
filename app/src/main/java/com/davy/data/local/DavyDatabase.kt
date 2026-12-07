@@ -11,6 +11,7 @@ import com.davy.data.local.dao.AddressBookDao
 import com.davy.data.local.dao.CalendarDao
 import com.davy.data.local.dao.CalendarEventDao
 import com.davy.data.local.dao.ContactDao
+import com.davy.data.local.dao.FileDao
 import com.davy.data.local.dao.SyncConfigurationDao
 import com.davy.data.local.dao.SyncStatusDao
 import com.davy.data.local.dao.TaskAlarmDao
@@ -22,6 +23,9 @@ import com.davy.data.local.entity.AddressBookEntity
 import com.davy.data.local.entity.CalendarEntity
 import com.davy.data.local.entity.CalendarEventEntity
 import com.davy.data.local.entity.ContactEntity
+import com.davy.data.local.entity.FileEntryEntity
+import com.davy.data.local.entity.FileLocalEntity
+import com.davy.data.local.entity.FilePinEntity
 import com.davy.data.local.entity.SyncConfigurationEntity
 import com.davy.data.local.entity.SyncStatusEntity
 import com.davy.data.local.entity.TaskAlarmEntity
@@ -59,9 +63,12 @@ import com.davy.data.local.entity.WebCalSubscriptionEntity
         TaskListEntity::class,
         TaskEntity::class,
         TaskAlarmEntity::class,
-        WebCalSubscriptionEntity::class
+        WebCalSubscriptionEntity::class,
+        FileEntryEntity::class,
+        FileLocalEntity::class,
+        FilePinEntity::class
     ],
-    version = 19,  // Bumped to add GEO, URL, ORGANIZER, SEQUENCE, COLOR, DURATION, COMMENT, all-day, timezone support
+    version = 20,
     autoMigrations = [
         AutoMigration(from = 14, to = 15)
     ],
@@ -124,7 +131,12 @@ abstract class DavyDatabase : RoomDatabase() {
      * DAO for WebCal subscription operations
      */
     abstract fun webCalSubscriptionDao(): WebCalSubscriptionDao
-    
+
+    /**
+     * DAO for WebDAV file listings, local copies and pins
+     */
+    abstract fun fileDao(): FileDao
+
     companion object {
         const val DATABASE_NAME = "davy_database"
 
@@ -296,6 +308,26 @@ abstract class DavyDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE tasks ADD COLUMN comment TEXT")
                 db.execSQL("ALTER TABLE tasks ADD COLUMN is_all_day INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE tasks ADD COLUMN timezone TEXT")
+            }
+        }
+
+        /**
+         * Manual migration from version 19 to 20: WebDAV file access.
+         * Account columns for the files root, plus the listing cache, local copies and pins.
+         * The CREATE statements are copied from schemas/20.json.
+         */
+        val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE accounts ADD COLUMN files_enabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE accounts ADD COLUMN files_url TEXT")
+                db.execSQL("ALTER TABLE accounts ADD COLUMN files_pins_wifi_only INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `file_entries` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `account_id` INTEGER NOT NULL, `path` TEXT NOT NULL, `parent_path` TEXT NOT NULL, `name` TEXT NOT NULL, `is_dir` INTEGER NOT NULL, `size` INTEGER NOT NULL, `mime_type` TEXT, `etag` TEXT, `last_modified` INTEGER, `file_id` TEXT, `permissions` TEXT, `children_fetched_at` INTEGER, FOREIGN KEY(`account_id`) REFERENCES `accounts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_file_entries_account_id_path` ON `file_entries` (`account_id`, `path`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_file_entries_account_id_parent_path` ON `file_entries` (`account_id`, `parent_path`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `file_local` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `account_id` INTEGER NOT NULL, `path` TEXT NOT NULL, `etag` TEXT, `local_path` TEXT NOT NULL, `size` INTEGER NOT NULL, `last_access` INTEGER NOT NULL, `pinned` INTEGER NOT NULL, `dirty` INTEGER NOT NULL, FOREIGN KEY(`account_id`) REFERENCES `accounts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_file_local_account_id_path` ON `file_local` (`account_id`, `path`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `file_pins` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `account_id` INTEGER NOT NULL, `path` TEXT NOT NULL, `is_dir` INTEGER NOT NULL, `created_at` INTEGER NOT NULL, FOREIGN KEY(`account_id`) REFERENCES `accounts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_file_pins_account_id_path` ON `file_pins` (`account_id`, `path`)")
             }
         }
     }

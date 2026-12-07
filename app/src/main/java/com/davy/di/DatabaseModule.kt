@@ -56,7 +56,8 @@ object DatabaseModule {
                 DavyDatabase.MIGRATION_15_16,
                 DavyDatabase.MIGRATION_16_17,
                 DavyDatabase.MIGRATION_17_18,
-                DavyDatabase.MIGRATION_18_19
+                DavyDatabase.MIGRATION_18_19,
+                DavyDatabase.MIGRATION_19_20
             )
             .build()
     }
@@ -147,5 +148,13 @@ object DatabaseModule {
         database: DavyDatabase
     ): WebCalSubscriptionDao {
         return database.webCalSubscriptionDao()
+    }
+
+    @Provides
+    @Singleton
+    fun provideFileDao(
+        database: DavyDatabase
+    ): com.davy.data.local.dao.FileDao {
+        return database.fileDao()
     }
 }

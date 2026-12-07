@@ -732,6 +732,7 @@
     <string name="whats_new_v1_1_4">• Detects Cloudflare blocks for CalDAV/CardDAV and shows a specific fix hint\n• Prevents blocked WebDAV requests from appearing as generic authentication failures\n• Improves DAV discovery and sync fallback handling for 403/404 responses</string>
     <string name="whats_new_v1_1_5">• Contact sync no longer downloads every vCard once an hour just to check for deletions, so it uses much less mobile data and battery\n• The hourly WebCal refresh no longer runs a second full CalDAV sync\n• Contact and calendar edits made while a sync is already running are retried instead of dropped</string>
     <string name="whats_new_v1_2_0">• Synology NAS: calendars are now found, not only contacts\n• A full DAV address such as example.com/caldav/ now works as entered\n• Calendars and contacts are detected separately for better server compatibility\n• Button labels on the add-account screen no longer get cut off</string>
+    <string name="whats_new_v1_3_0">• Files: browse, open and save your server files in the Files app, on Nextcloud and other WebDAV servers\n• Keep files and folders offline, with a cache limit you choose\n• Nextcloud: thumbnails, search and public links\n• Self-signed certificates: trust your server once, DAVy warns you when its certificate changes\n• Contacts with &amp;, &lt; or &gt; in their details now show correctly</string>
     <string name="whats_new_v1_2_1">• Synology NAS: contacts from Synology Contacts are now imported into the Contacts app\n• Changed and deleted contacts reach the right address on servers other than Nextcloud\n• Contacts are downloaded right after adding an account</string>
 
     <!-- Task Management -->
@@ -769,4 +770,76 @@
         <item quantity="other">%d subtasks</item>
     </plurals>
     <string name="subtask">Subtask</string>
+    <!-- Server certificate trust (trust on first use) -->
+    <string name="certificate_untrusted_title">Server certificate not trusted</string>
+    <string name="certificate_changed_title">Server certificate changed</string>
+    <string name="certificate_notification_text">Sync for %1$s is blocked: %2$s presents a certificate DAVy does not trust. Tap to review it.</string>
+    <string name="certificate_old_fingerprint">Trusted SHA-256: %1$s</string>
+    <string name="certificate_new_fingerprint">Presented SHA-256: %1$s</string>
+    <string name="certificate_dialog_title">Trust this certificate?</string>
+    <string name="certificate_dialog_intro">%1$s presents a certificate that no trusted authority signed. Trust it only if this fingerprint matches the one your server shows.</string>
+    <string name="certificate_dialog_changed">The certificate of %1$s changed since you trusted it. A renewal does this, but so does someone intercepting the connection.</string>
+    <string name="certificate_subject">Issued to: %1$s</string>
+    <string name="certificate_issuer">Issued by: %1$s</string>
+    <string name="certificate_valid_until">Valid until: %1$s</string>
+    <string name="certificate_trust">Trust</string>
+    <string name="certificate_reject">Do not trust</string>
+    <string name="certificate_section_title">Server certificate</string>
+    <string name="certificate_pinned">Self-signed certificate trusted
+SHA-256 %1$s</string>
+    <string name="certificate_system">Trusted by the system</string>
+    <string name="certificate_check">Check server certificate</string>
+    <string name="certificate_check_ok">The server certificate is trusted.</string>
+    <string name="certificate_check_failed">Check failed: %1$s</string>
+    <string name="certificate_remove_pin">Remove trust</string>
+    <string name="files_only_account">Files only (WebDAV)</string>
+    <string name="files_only_account_description">Server files in the Files app, without calendars or contacts</string>
+    <string name="files_webdav_url">WebDAV URL</string>
+    <string name="files_webdav_url_placeholder">nas.example.com/webdav</string>
+    <string name="files_server_support">Tested with Nextcloud and generic WebDAV servers. ownCloud, Synology WebDAV and cloud storage providers should work but are untested.</string>
+    <string name="files_url_not_found">No folder at this address. Check the URL.</string>
+    <string name="files_url_not_folder">This address is a file, not a folder.</string>
+    <string name="files_url_unauthorized">The server refused the username or password.</string>
+    <string name="files_url_not_webdav">The server does not answer as a WebDAV server at this address.</string>
+    <string name="files_section_title">Files</string>
+    <string name="files_enable">Show files in the Files app</string>
+    <string name="files_enable_description">Browse, open and save server files from any app</string>
+    <string name="files_url_check">Check and save</string>
+    <string name="files_url_needed">DAVy found no Nextcloud files folder. Enter the WebDAV URL of your files.</string>
+    <string name="files_checking">Checking…</string>
+    <string name="files_needs_connection">Needs a connection</string>
+    <string name="file_conflict_title">Saved as a conflict copy</string>
+    <string name="file_conflict_text">\"%1$s\" changed on the server while you edited it. Your version is saved as \"%2$s\" in the same folder.</string>
+    <string name="file_upload_failed_title">Upload failed</string>
+    <string name="file_upload_failed_text">\"%1$s\" could not be saved to the server (%2$s). Your version is kept on this device and DAVy tries again with the next sync.</string>
+    <string name="file_transfer_channel">File transfers</string>
+    <string name="file_uploading">Uploading %1$s</string>
+    <string name="files_tab">Files</string>
+    <string name="files_cache_usage">Cache: %1$s of %2$s</string>
+    <string name="files_offline_usage">Offline: %1$s</string>
+    <string name="files_clear_cache">Clear cache</string>
+    <string name="files_cache_cleared">Cache cleared</string>
+    <string name="files_cache_limit">Cache limit</string>
+    <string name="files_pins_wifi_only">Update offline files on Wi-Fi only</string>
+    <string name="files_pin">Keep offline</string>
+    <string name="files_unpin">Stop keeping offline</string>
+    <string name="files_pinned_by_folder">Offline with its folder</string>
+    <string name="files_pin_folder_title">Keep folder offline?</string>
+    <string name="files_pin_folder_text">\"%1$s\" with all subfolders: %2$s. The files download now and stay up to date with each sync.</string>
+    <string name="files_pin_folder_size_unknown">DAVy could not read the folder size.</string>
+    <string name="files_calculating_size">Calculating size…</string>
+    <string name="files_empty_folder">This folder is empty</string>
+    <string name="files_load_failed">Could not load the folder: %1$s</string>
+    <string name="files_open_failed">No app can open this file</string>
+    <string name="files_up">Up one folder</string>
+    <string name="files_share_link">Copy public link</string>
+    <string name="files_share_title">New public link</string>
+    <string name="files_share_text">\"%1$s\" has no public link yet. Anyone with the link can view and download it.</string>
+    <string name="files_share_password">Password (optional)</string>
+    <string name="files_share_expiry">Expires</string>
+    <string name="files_share_no_expiry">Never</string>
+    <string name="files_share_days">In %1$d days</string>
+    <string name="files_share_create">Create and copy</string>
+    <string name="files_share_copied">Link copied</string>
+    <string name="files_share_failed">No link: %1$s</string>
 </resources>

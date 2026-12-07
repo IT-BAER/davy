@@ -37,8 +37,8 @@ android {
         applicationId = "com.davy"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-            versionCode = 16
-            versionName = "1.2.1"
+            versionCode = 17
+            versionName = "1.3.0"
 
         testInstrumentationRunner = "com.davy.HiltTestRunner"
         
@@ -167,6 +167,10 @@ android {
         getByName("test") {
             java.setSrcDirs(listOf("src/unitTest/java"))
         }
+        // Room MigrationTestHelper reads the exported schemas as assets
+        getByName("androidTest") {
+            assets.srcDir("$projectDir/schemas")
+        }
     }
 }
 
@@ -235,6 +239,7 @@ dependencies {
     testImplementation(libs.room.testing)
     testImplementation(libs.orgjson)
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
 
     // Testing - Android
     androidTestImplementation(libs.bundles.testing.android)
@@ -242,6 +247,7 @@ dependencies {
     androidTestImplementation(libs.androidx.work.testing)
     androidTestImplementation(libs.hilt.android.testing)
     androidTestImplementation(libs.truth)
+    androidTestImplementation(libs.room.testing)
     androidTestImplementation(libs.mockk.android)
     kspAndroidTest(libs.hilt.compiler)
 

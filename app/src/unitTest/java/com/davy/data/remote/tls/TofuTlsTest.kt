@@ -1,0 +1,119 @@
+package com.davy.data.remote.tls
+
+import com.google.common.truth.Truth.assertThat
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import java.io.IOException
+
+/**
+ * Trust on first use: the platform CA check decides first; a stored pin only rescues a
+ * certificate the platform rejects, and only for the host it was accepted for.
+ */
+class TofuTlsTest {
+
+    private lateinit var server: MockWebServer
+    private lateinit var host: String
+    private val ca = HeldCertificate.Builder().certificateAuthority(0).commonName("Test CA").build()
+    private val platform = HandshakeCertificates.Builder().addTrustedCertificate(ca.certificate).build().trustManager
+    private val pins = FakePins()
+
+    @BeforeEach
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        host = server.hostName
+    }
+
+    @AfterEach
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun `CA-valid server passes without a pin and never consults pins`() {
+        serve(HeldCertificate.Builder().signedBy(ca).addSubjectAlternativeName(host).build())
+
+        assertThat(get()).isEqualTo(200)
+        assertThat(pins.lookups).isEqualTo(0)
+    }
+
+    @Test
+    fun `self-signed server without pin fails with its fingerprint`() {
+        val selfSigned = HeldCertificate.Builder().commonName("nas").addSubjectAlternativeName(host).build()
+        serve(selfSigned)
+
+        val e = assertThrows<IOException> { get() }
+        val untrusted = e.findUntrustedCertificate()
+
+        assertThat(untrusted).isNotNull()
+        assertThat(untrusted!!.fingerprint).isEqualTo(sha256Fingerprint(selfSigned.certificate))
+        assertThat(untrusted.host).isEqualTo(host)
+        assertThat(untrusted.previousFingerprint).isNull()
+    }
+
+    @Test
+    fun `pinned self-signed certificate passes even when it names another host`() {
+        val selfSigned = HeldCertificate.Builder().commonName("nas").addSubjectAlternativeName("nas.example").build()
+        serve(selfSigned)
+        pins.byHost[host] = setOf(sha256Fingerprint(selfSigned.certificate))
+
+        assertThat(get()).isEqualTo(200)
+    }
+
+    @Test
+    fun `changed self-signed certificate is blocked and reports the old pin`() {
+        val old = HeldCertificate.Builder().commonName("nas").build()
+        val current = HeldCertificate.Builder().commonName("nas").addSubjectAlternativeName(host).build()
+        serve(current)
+        pins.byHost[host] = setOf(sha256Fingerprint(old.certificate))
+
+        val untrusted = assertThrows<IOException> { get() }.findUntrustedCertificate()
+
+        assertThat(untrusted!!.fingerprint).isEqualTo(sha256Fingerprint(current.certificate))
+        assertThat(untrusted.previousFingerprint).isEqualTo(sha256Fingerprint(old.certificate))
+    }
+
+    @Test
+    fun `pin of another host does not help`() {
+        val selfSigned = HeldCertificate.Builder().commonName("nas").addSubjectAlternativeName(host).build()
+        serve(selfSigned)
+        pins.byHost["other.example"] = setOf(sha256Fingerprint(selfSigned.certificate))
+
+        assertThat(assertThrows<IOException> { get() }.findUntrustedCertificate()).isNotNull()
+    }
+
+    @Test
+    fun `fingerprint is colon separated upper-case SHA-256`() {
+        val fp = sha256Fingerprint(ca.certificate)
+
+        assertThat(fp).matches("([0-9A-F]{2}:){31}[0-9A-F]{2}")
+    }
+
+    private fun serve(cert: HeldCertificate) {
+        val serverCerts = HandshakeCertificates.Builder().heldCertificate(cert).build()
+        server.useHttps(serverCerts.sslSocketFactory(), false)
+        server.enqueue(MockResponse().setResponseCode(200))
+    }
+
+    private fun get(): Int {
+        val client = TofuTls.install(OkHttpClient.Builder(), pins, platform).build()
+        return client.newCall(Request.Builder().url(server.url("/")).build()).execute().use { it.code }
+    }
+
+    private class FakePins : PinLookup {
+        val byHost = mutableMapOf<String, Set<String>>()
+        var lookups = 0
+        override fun pinsForHost(host: String): Set<String> {
+            lookups++
+            return byHost[host].orEmpty()
+        }
+    }
+}
