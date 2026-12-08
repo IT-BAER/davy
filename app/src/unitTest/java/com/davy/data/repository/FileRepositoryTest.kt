@@ -302,6 +302,37 @@ class FileRepositoryTest {
     }
 
     @Test
+    fun `RV3-L1 an unfinished save that equals the local copy is dropped, a shortened one stays a conflict copy`() = runTest {
+        val quiet = clock.millis() - 11 * 60_000
+        fun cached(name: String, text: String) = File(tmp, "cache/1/$name").apply { parentFile!!.mkdirs(); writeText(text) }
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/a.txt", etag = "\"e0\"", localPath = cached("a", "server text").path, size = 11))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/c.txt", etag = "\"e1\"", localPath = cached("c", "abcdef").path, size = 6))
+        val dead = repo()
+        // Opened "rw" and copied, then the process died before the editor changed anything.
+        val same = dead.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("server text"); setLastModified(quiet) }
+        // A shorter text may be an edit that removed the end: kept.
+        dead.newSaveFile(1, "docs/c.txt", "\"e1\"").apply { writeText("abc"); setLastModified(quiet) }
+
+        val recovered = repo().recoverSaves(setOf(1))
+
+        assertThat(recovered.map { it.path }).containsExactly("docs/c (conflict 2026-12-07 2305).txt")
+        assertThat(same.exists()).isFalse()
+        assertThat(File(tmp, "uploads/1").list()!!.filter { it.startsWith(same.name) }).isEmpty()
+        assertThat(dao.getLocal(1, "docs/a.txt")!!.dirty).isFalse()
+    }
+
+    @Test
+    fun `RV3-L2 a save dated in the future after the clock went back waits one quiet period from now`() = runTest {
+        val dead = repo()
+        dead.newSaveFile(1, "docs/f.txt", null).apply { writeText("f"); setLastModified(clock.millis() + 3_600_000) }
+
+        assertThat(repo().recoverSaves(setOf(1))).isEmpty()
+        clock.advance(11 * 60_000)
+
+        assertThat(repo().recoverSaves(setOf(1)).map { it.path }).containsExactly("docs/f (conflict 2026-12-07 2316).txt")
+    }
+
+    @Test
     fun `RV-C3 recovery never replaces a newer save that lands while it runs`() = runTest {
         val dead = repo()
         val orphan = dead.newSaveFile(1, "a.txt", null).apply { writeText("old"); setLastModified(1_000_000) }
@@ -755,6 +786,41 @@ class FileRepositoryTest {
         assertThat(dao.getChildren(1, "docs").map { it.name }).containsExactly("sub", "keep.txt", "new.txt").inOrder()
         val requests = List(server.requestCount) { server.takeRequest() }.map { "${it.method} ${it.path}" }
         assertThat(requests).doesNotContain("GET /dav/docs/keep.txt")
+    }
+
+    @Test
+    fun `LOW-5 an unsent edit whose file is gone is dropped instead of queued again`() = runTest {
+        val repo = repo()
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "Docs/c1-big.bin", etag = "\"o\"", localPath = File(tmp, "uploads-lost").path, size = 1, dirty = true))
+        val edit = File(tmp, "uploads-edit").apply { writeText("e") }
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/edit.txt", etag = "\"o\"", localPath = edit.path, size = 1, dirty = true))
+
+        val result = repo.syncPins(1)
+
+        assertThat(result.dirty.map { it.path }).containsExactly("docs/edit.txt")
+        assertThat(dao.getLocal(1, "Docs/c1-big.bin")).isNull()
+        assertThat(dao.getLocal(1, "docs/edit.txt")!!.dirty).isTrue()
+    }
+
+    @Test
+    fun `RV-M2 an upload that ends after the files url changed leaves no chain of the old server`() = runTest {
+        val repo = repo()
+        val source = File(tmp, "s.txt").apply { writeText("v1") }
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                kotlinx.coroutines.runBlocking { repo.forgetServer(1) }
+                return MockResponse().setResponseCode(204).setHeader("ETag", "\"n1\"")
+            }
+        }
+        repo.upload(1, "s.txt", source, expectedEtag = "\"base\"")
+
+        assertThat(File(tmp, "uploads/1/own-uploads").exists()).isFalse()
+        // On the new server "base" is just an ETag: no old chain may turn it into n1.
+        server.dispatcher = okhttp3.mockwebserver.QueueDispatcher()
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"m1\""))
+        repo.upload(1, "s.txt", source, expectedEtag = "\"base\"")
+        server.takeRequest()
+        assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"base\"")
     }
 
     @Test

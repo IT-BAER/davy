@@ -160,10 +160,12 @@ class AccountDetailViewModel @Inject constructor(
     }
 
     /** Input and URL of the files URL being validated, while its certificate prompt is open. */
+    @Volatile
     private var pendingFilesInput: Pair<String, String>? = null
 
     fun rejectServerCertificate() {
         _certificatePrompt.value = null
+        pendingFilesInput?.second?.toHttpUrlOrNull()?.let { certificatePins.discard(it.host) }
         pendingFilesInput = null
     }
 
@@ -238,10 +240,12 @@ class AccountDetailViewModel @Inject constructor(
                 _filesSetup.value = FilesSetupState.Idle
             } catch (e: FilesUrlException) {
                 pendingFilesInput = null
+                certificatePins.discard(url.host)
                 _filesSetup.value = FilesSetupState.NeedsUrl(e.reason)
             } catch (e: Exception) {
                 showUntrustedOr(e) {
                     pendingFilesInput = null
+                    certificatePins.discard(url.host)
                     _filesSetup.value = FilesSetupState.NeedsUrl(FilesUrlException.Reason.CONNECTION)
                 }
             }
@@ -259,9 +263,11 @@ class AccountDetailViewModel @Inject constructor(
         }
     }
 
+    // Files on or off starts or stops the pin job and, for a files-only account, the WebCal job.
     private suspend fun saveAccount(updated: Account) {
         accountRepository.update(updated)
         _account.value = updated
+        accountSyncConfigurationManager.scheduleServiceSpecificSync(updated.id, preserve = true)
     }
 
     // PERFORMANCE: Internal individual StateFlows for flexibility

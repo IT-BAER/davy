@@ -177,6 +177,15 @@ ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
+// Baselines hold the findings in code older than these checks; new code must pass.
+detekt {
+    baseline = file("detekt-baseline.xml")
+}
+
+ktlint {
+    baseline.set(file("ktlint-baseline.xml"))
+}
+
 dependencies {
     // Kotlin
     implementation(libs.kotlin.stdlib)

@@ -92,14 +92,20 @@ class PinSyncWorker @AssistedInject constructor(
             WorkManager.getInstance(context).cancelUniqueWork(periodicName(accountId))
         }
 
-        /** One run now; [accountId] null covers every account with files. It also re-sends refused edits. */
-        fun runNow(context: Context, accountId: Long?, wifiOnly: Boolean = false) {
+        /**
+         * One run now; [accountId] null covers every account with files. [resendRefused] ("Sync now") also
+         * re-sends refused edits; a run without it (a new pin) queues behind a waiting one instead of replacing it.
+         */
+        fun runNow(context: Context, accountId: Long?, wifiOnly: Boolean = false, resendRefused: Boolean = true) {
             val request = OneTimeWorkRequestBuilder<PinSyncWorker>()
-                .setInputData(workDataOf(KEY_ACCOUNT to (accountId ?: ALL), KEY_MANUAL to true))
+                .setInputData(workDataOf(KEY_ACCOUNT to (accountId ?: ALL), KEY_MANUAL to resendRefused))
                 .setConstraints(constraints(wifiOnly))
                 .build()
-            WorkManager.getInstance(context)
-                .enqueueUniqueWork("file-pins-now ${accountId ?: "all"}", ExistingWorkPolicy.REPLACE, request)
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                "file-pins-now ${accountId ?: "all"}",
+                if (resendRefused) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE,
+                request
+            )
         }
     }
 }

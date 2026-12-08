@@ -28,6 +28,21 @@ class AccountPinsTest {
     }
 
     @Test
+    fun `LOW-12 an account serves its own host and port only`() {
+        val nextcloud = account("https://localhost:8088/remote.php/dav", "https://localhost:8088/remote.php/dav/files/u/", "N", null)
+        val rclone = account("https://localhost:8090", "https://localhost:8090/", "R", null)
+        val nas = account("https://NAS.lan/dav", "https://files.lan:8443/webdav/", "S", "F")
+
+        assertThat(nextcloud.serves("localhost", 8088)).isTrue()
+        assertThat(rclone.serves("localhost", 8088)).isFalse()
+        assertThat(nas.serves("nas.lan", 443)).isTrue()
+        assertThat(nas.serves("files.lan", 8443)).isTrue()
+        assertThat(nas.serves("files.lan", 443)).isFalse()
+        // Port unknown: the host decides.
+        assertThat(rclone.serves("localhost", -1)).isTrue()
+    }
+
+    @Test
     fun `a files host without its own pin falls back to the account pin`() {
         val a = account("https://nas.lan", "https://files.lan/", "S", null)
 

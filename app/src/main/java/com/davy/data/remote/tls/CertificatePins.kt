@@ -39,6 +39,11 @@ class CertificatePins @Inject constructor(
         accepted[host.lowercase()] = fingerprint
     }
 
+    /** Forgets a fingerprint accepted for [host] that no account stored. */
+    fun discard(host: String) {
+        accepted.remove(host.lowercase())
+    }
+
     /** The fingerprint accepted for the host of [url] during account creation, removed on read. */
     fun consumeAccepted(url: String): String? =
         url.toHttpUrlOrNull()?.host?.lowercase()?.let { accepted.remove(it) }
@@ -54,9 +59,8 @@ class CertificatePins @Inject constructor(
     }
 
     private fun notifyAccounts(e: UntrustedCertificateException) {
-        val h = e.host.lowercase()
-        if (h.isEmpty()) return
-        accountDao.getAllBlocking().filter { h in it.hosts() }.forEach { account ->
+        if (e.host.isEmpty()) return
+        accountDao.getAllBlocking().filter { it.serves(e.host, e.port) }.forEach { account ->
             NotificationHelper.showCertificateNotification(
                 context = context,
                 accountId = account.id,
@@ -67,10 +71,12 @@ class CertificatePins @Inject constructor(
             )
         }
     }
-
-    private fun AccountEntity.hosts(): Set<String> =
-        listOfNotNull(serverUrl, filesUrl).mapNotNull { it.toHttpUrlOrNull()?.host?.lowercase() }.toSet()
 }
+
+/** True when the server or files URL of this account is [host] on [port]; a negative port matches any port. */
+internal fun AccountEntity.serves(host: String, port: Int): Boolean =
+    listOfNotNull(serverUrl, filesUrl).mapNotNull { it.toHttpUrlOrNull() }
+        .any { it.host.equals(host, ignoreCase = true) && (port < 0 || it.port == port) }
 
 /** Pins of this account for [host]: the account pin on the server host, the files pin (else the account pin) on the files host. */
 internal fun AccountEntity.pinsForHost(host: String): Set<String> {

@@ -27,6 +27,8 @@ fun interface PinLookup {
  */
 class UntrustedCertificateException(
     val host: String,
+    /** Peer port of the rejected connection, -1 when unknown. */
+    val port: Int,
     val certificate: X509Certificate,
     val fingerprint: String,
     val previousFingerprint: String?,
@@ -78,24 +80,31 @@ private class TofuTrustManager(
     private val pins: PinLookup
 ) : X509ExtendedTrustManager() {
 
-    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, socket: Socket?) =
-        check(chain, authType, (socket as? SSLSocket)?.handshakeSession?.peerHost)
+    // The connection goes to the platform: under a domain-config Android rejects the host-unaware check.
+    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, socket: Socket?) {
+        val session = (socket as? SSLSocket)?.handshakeSession
+        check(chain, session?.peerHost, session?.peerPort ?: -1) {
+            (platform as? X509ExtendedTrustManager)?.checkServerTrusted(chain, authType, socket) ?: platform.checkServerTrusted(chain, authType)
+        }
+    }
 
     override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, engine: SSLEngine?) =
-        check(chain, authType, engine?.peerHost)
+        check(chain, engine?.peerHost, engine?.peerPort ?: -1) {
+            (platform as? X509ExtendedTrustManager)?.checkServerTrusted(chain, authType, engine) ?: platform.checkServerTrusted(chain, authType)
+        }
 
     override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) =
-        check(chain, authType, null)
+        check(chain, null, -1) { platform.checkServerTrusted(chain, authType) }
 
-    private fun check(chain: Array<X509Certificate>, authType: String, host: String?) {
+    private fun check(chain: Array<X509Certificate>, host: String?, port: Int, platformCheck: () -> Unit) {
         try {
-            platform.checkServerTrusted(chain, authType)
+            platformCheck()
         } catch (e: CertificateException) {
             val leaf = chain.firstOrNull() ?: throw e
             val fingerprint = sha256Fingerprint(leaf)
             val hostPins = host?.let { pins.pinsForHost(it) }.orEmpty()
             if (fingerprint in hostPins) return
-            throw UntrustedCertificateException(host ?: "", leaf, fingerprint, hostPins.firstOrNull(), e)
+            throw UntrustedCertificateException(host ?: "", port, leaf, fingerprint, hostPins.firstOrNull(), e)
         }
     }
 

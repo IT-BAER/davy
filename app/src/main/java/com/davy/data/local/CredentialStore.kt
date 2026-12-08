@@ -15,6 +15,8 @@ import javax.inject.Singleton
  * 
  * @property context Application context
  */
+// androidx.security:security-crypto is deprecated as a whole; leaving it means migrating every stored password.
+@Suppress("DEPRECATION")
 @Singleton
 class CredentialStore @Inject constructor(
     @ApplicationContext private val context: Context

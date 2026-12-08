@@ -165,7 +165,7 @@ class FilesViewModel @Inject constructor(
         val accountId = id
         viewModelScope.launch(Dispatchers.IO) {
             repository.pin(accountId, entry.path, entry.isDir)
-            PinSyncWorker.runNow(context, accountId, wifiOnly = pinsWifiOnly.value)
+            PinSyncWorker.runNow(context, accountId, wifiOnly = pinsWifiOnly.value, resendRefused = false)
             syncConfiguration.scheduleServiceSpecificSync(accountId, preserve = true)
         }
     }

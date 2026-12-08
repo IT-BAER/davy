@@ -12,6 +12,11 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import java.io.IOException
+import java.net.Socket
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.X509ExtendedTrustManager
 
 /**
  * Trust on first use: the platform CA check decides first; a stored pin only rescues a
@@ -60,6 +65,15 @@ class TofuTlsTest {
     }
 
     @Test
+    fun `LOW-12 the rejection names the port`() {
+        serve(HeldCertificate.Builder().commonName("nas").addSubjectAlternativeName(host).build())
+
+        val untrusted = assertThrows<IOException> { get() }.findUntrustedCertificate()
+
+        assertThat(untrusted!!.port).isEqualTo(server.port)
+    }
+
+    @Test
     fun `pinned self-signed certificate passes even when it names another host`() {
         val selfSigned = HeldCertificate.Builder().commonName("nas").addSubjectAlternativeName("nas.example").build()
         serve(selfSigned)
@@ -88,6 +102,29 @@ class TofuTlsTest {
         pins.byHost["other.example"] = setOf(sha256Fingerprint(selfSigned.certificate))
 
         assertThat(assertThrows<IOException> { get() }.findUntrustedCertificate()).isNotNull()
+    }
+
+    @Test
+    fun `LOW-14 a platform check that needs the host gets the connection`() {
+        serve(HeldCertificate.Builder().signedBy(ca).addSubjectAlternativeName(host).build())
+        val real = platform as X509ExtendedTrustManager
+        // Android's RootTrustManager under a domain-config refuses the host-unaware call.
+        val hostAware = object : X509ExtendedTrustManager() {
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) =
+                throw CertificateException("Domain specific configurations require that hostname aware checkServerTrusted is used")
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, socket: Socket?) =
+                real.checkServerTrusted(chain, authType, socket)
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, engine: SSLEngine?) =
+                real.checkServerTrusted(chain, authType, engine)
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = real.checkClientTrusted(chain, authType)
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String, socket: Socket?) = real.checkClientTrusted(chain, authType, socket)
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String, engine: SSLEngine?) = real.checkClientTrusted(chain, authType, engine)
+            override fun getAcceptedIssuers(): Array<X509Certificate> = real.acceptedIssuers
+        }
+        val client = TofuTls.install(OkHttpClient.Builder(), pins, hostAware).build()
+
+        assertThat(client.newCall(Request.Builder().url(server.url("/")).build()).execute().use { it.code }).isEqualTo(200)
+        assertThat(pins.lookups).isEqualTo(0)
     }
 
     @Test

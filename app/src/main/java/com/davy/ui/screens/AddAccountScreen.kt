@@ -2222,10 +2222,18 @@ class AddAccountViewModel @Inject constructor(
         }
     }
 
+    /** Hosts trusted here: an abandoned add forgets them; after an add they last until the process ends. */
+    private val trustedHosts = mutableSetOf<String>()
+
+    override fun onCleared() {
+        if (!_uiState.value.accountCreated) trustedHosts.forEach(certificatePins::discard)
+    }
+
     /** The user trusts the shown certificate: remember it and repeat the add. */
     fun onTrustCertificate() {
         val prompt = _uiState.value.certificatePrompt ?: return
         certificatePins.accept(prompt.host, prompt.fingerprint)
+        trustedHosts += prompt.host
         _uiState.value = _uiState.value.copy(certificatePrompt = null)
         if (_uiState.value.loginMethod == LoginMethod.WEBDAV_FILES) onAddFilesAccountClicked() else onAddAccountClicked()
     }

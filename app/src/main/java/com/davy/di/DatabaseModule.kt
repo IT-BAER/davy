@@ -44,7 +44,7 @@ object DatabaseModule {
             DavyDatabase::class.java,
             DavyDatabase.DATABASE_NAME
         )
-            .fallbackToDestructiveMigrationFrom(1, 2, 3, 4, 5, 6)
+            .fallbackToDestructiveMigrationFrom(dropAllTables = false, 1, 2, 3, 4, 5, 6)
             .addMigrations(
                 DavyDatabase.MIGRATION_7_8,
                 DavyDatabase.MIGRATION_8_9,

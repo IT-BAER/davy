@@ -118,6 +118,8 @@ class FileRepository(
     private class OwnUploads(val replaced: LinkedHashSet<String>, var latest: String)
     private val ownUploads = ConcurrentHashMap<String, OwnUploads>()
     private val ownUploadsLoaded = mutableSetOf<Long>()
+    /** Raised by [forgetServer] under the ownUploadsLoaded lock: an upload begun before it records no chain. */
+    private val serverEpochs = ConcurrentHashMap<Long, Int>()
 
     /** Search support per account, with the files URL it was measured for. */
     private val searchSupport = ConcurrentHashMap<Long, Pair<HttpUrl, Boolean>>()
@@ -340,11 +342,12 @@ class FileRepository(
         val key = key(accountId, path)
         // A save that started from an ETag our own earlier upload replaced is not a conflict.
         withContext(io) { loadOwnUploads(accountId) }
+        val epoch = serverEpochs[accountId] ?: 0
         val ifMatch = ownUploads[key]?.takeIf { expectedEtag in it.replaced }?.latest ?: expectedEtag
         val etag = try {
             send(account, path, source, ifMatch = ifMatch, createOnly = ifMatch == null).also { newEtag ->
                 if (ifMatch != null && newEtag != null) {
-                    rememberOwnUpload(accountId, key, ifMatch, expectedEtag, newEtag)
+                    rememberOwnUpload(accountId, key, ifMatch, expectedEtag, newEtag, epoch)
                 } else if (ownUploads.remove(key) != null) {
                     withContext(io) { saveOwnUploads(accountId) }
                 }
@@ -352,7 +355,7 @@ class FileRepository(
         } catch (e: PreconditionFailedException) {
             // A resend of an upload that went through before the process died: nothing to keep apart.
             serverHolds(account, path, source)?.let { held ->
-                if (ifMatch != null && held.etag != null) rememberOwnUpload(accountId, key, ifMatch, expectedEtag, held.etag)
+                if (ifMatch != null && held.etag != null) rememberOwnUpload(accountId, key, ifMatch, expectedEtag, held.etag, epoch)
                 afterUpload(accountId, path, held.etag, source.length())
                 return UploadResult(path, held.etag, conflict = false)
             }
@@ -387,19 +390,24 @@ class FileRepository(
     }
 
     /** Our upload replaced [ifMatch] (and [expectedEtag]) with [newEtag]. */
-    private suspend fun rememberOwnUpload(accountId: Long, key: String, ifMatch: String, expectedEtag: String?, newEtag: String) {
-        // A save from a version we did not write starts a new chain: older ETags must conflict again.
-        val own = ownUploads.compute(key) { _, chain ->
-            chain?.takeIf { expectedEtag in it.replaced || expectedEtag == it.latest } ?: OwnUploads(linkedSetOf(), newEtag)
-        }!!
-        synchronized(own) {
-            own.replaced += ifMatch
-            expectedEtag?.let { own.replaced += it }
-            while (own.replaced.size > MAX_OWN_ETAGS) own.replaced.remove(own.replaced.first())
-            own.latest = newEtag
+    private suspend fun rememberOwnUpload(accountId: Long, key: String, ifMatch: String, expectedEtag: String?, newEtag: String, epoch: Int) =
+        withContext(io) {
+            synchronized(ownUploadsLoaded) {
+                // The files URL changed while the upload ran: its ETags belong to the old server.
+                if ((serverEpochs[accountId] ?: 0) != epoch) return@withContext
+                // A save from a version we did not write starts a new chain: older ETags must conflict again.
+                val own = ownUploads.compute(key) { _, chain ->
+                    chain?.takeIf { expectedEtag in it.replaced || expectedEtag == it.latest } ?: OwnUploads(linkedSetOf(), newEtag)
+                }!!
+                synchronized(own) {
+                    own.replaced += ifMatch
+                    expectedEtag?.let { own.replaced += it }
+                    while (own.replaced.size > MAX_OWN_ETAGS) own.replaced.remove(own.replaced.first())
+                    own.latest = newEtag
+                }
+                saveOwnUploads(accountId)
+            }
         }
-        withContext(io) { saveOwnUploads(accountId) }
-    }
 
     private class Held(val etag: String?)
 
@@ -635,10 +643,16 @@ class FileRepository(
                     note.delete()
                     continue
                 }
+                // A time ahead of the clock (clock set back) starts the quiet period from now.
+                if (!armed && file.lastModified() > clock.millis()) {
+                    file.setLastModified(clock.millis())
+                    continue
+                }
                 // The writer may still hold the file through a descriptor that outlived the old process.
                 if (!armed && clock.millis() - file.lastModified() < UNFINISHED_QUIET_MS) continue
-                // Opened, never written, never closed: nothing to keep.
-                if (!armed && file.length() == 0L) {
+                // Opened, never written, never closed: nothing to keep. Copied for "rw" and left unchanged: the local
+                // copy holds it. A shorter text may be an edit that removed the end, so it stays.
+                if (!armed && (file.length() == 0L || sameContent(file, localLock.withLock { fileDao.getLocal(accountId, path) }))) {
                     file.delete()
                     note.delete()
                     continue
@@ -658,6 +672,15 @@ class FileRepository(
             }
         }
         return recovered
+    }
+
+    private fun sameContent(file: File, local: FileLocalEntity?): Boolean {
+        val copy = File(local?.localPath ?: return false)
+        return try {
+            copy.length() == file.length() && copy.inputStream().buffered().use { a -> file.inputStream().buffered().use { b -> sameBytes(a, b) } }
+        } catch (e: IOException) {
+            false
+        }
     }
 
     // Line 1 the ETag (never holds a line break), the rest the path; written whole or not at all.
@@ -743,8 +766,12 @@ class FileRepository(
         }
         File(dirs.cache, "$accountId/$THUMBS").deleteRecursively()
         val prefix = "$accountId/"
-        listOf(refreshFailures, revalidated, ownUploads).forEach { map -> map.keys.removeIf { it.startsWith(prefix) } }
-        synchronized(ownUploadsLoaded) { ownUploadsFile(accountId).delete() }
+        listOf(refreshFailures, revalidated).forEach { map -> map.keys.removeIf { it.startsWith(prefix) } }
+        synchronized(ownUploadsLoaded) {
+            serverEpochs.merge(accountId, 1, Int::plus)
+            ownUploads.keys.removeIf { it.startsWith(prefix) }
+            ownUploadsFile(accountId).delete()
+        }
         noPreview.removeIf { it.startsWith(prefix) }
     }
 
@@ -821,7 +848,13 @@ class FileRepository(
                 }
             }
         }
-        return PinSyncResult(downloaded, removed, fileDao.getDirty(accountId))
+        // An unsent edit whose file is gone has nothing to send; its row would queue an upload at every sync.
+        val dirty = localLock.withLock {
+            val (present, lost) = fileDao.getDirty(accountId).partition { File(it.localPath).exists() }
+            lost.forEach { fileDao.deleteLocal(it.id) }
+            present
+        }
+        return PinSyncResult(downloaded, removed, dirty)
     }
 
     private suspend fun syncPinnedFolder(accountId: Long, root: String): Pair<Int, Int> {
