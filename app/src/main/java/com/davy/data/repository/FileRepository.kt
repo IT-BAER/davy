@@ -140,6 +140,9 @@ class FileRepository(
     /** Upload files of saves still open or not yet recorded in this process; [recoverSaves] leaves them alone. */
     private val openSaves = ConcurrentHashMap.newKeySet<String>()
 
+    /** One recovery at a time: two runs over the same note would record its save twice. */
+    private val recoverLock = Mutex()
+
     suspend fun account(accountId: Long): FilesAccount =
         accounts.get(accountId) ?: throw FileNotFoundException("No file account $accountId")
 
@@ -613,6 +616,11 @@ class FileRepository(
         openSaves -= file.path
     }
 
+    /** A closed save this process could not queue: [recoverSaves] may finish it now, as after a restart. */
+    fun releaseSave(file: File) {
+        openSaves -= file.path
+    }
+
     /** A save whose write failed: the file and its notes go. */
     fun discardSave(file: File) {
         file.delete()
@@ -629,7 +637,7 @@ class FileRepository(
      * be incomplete: once untouched for [UNFINISHED_QUIET_MS] it becomes a new conflict copy next to the
      * file, so neither the server file nor the content is lost; an empty one is dropped.
      */
-    suspend fun recoverSaves(accountIds: Set<Long>): List<RecoveredSave> {
+    suspend fun recoverSaves(accountIds: Set<Long>): List<RecoveredSave> = recoverLock.withLock {
         val recovered = mutableListOf<RecoveredSave>()
         for (accountId in accountIds) {
             val notes = File(dirs.uploads, "$accountId").listFiles { f -> f.name.endsWith(SAVE_NOTE) || f.name.endsWith(OPEN_NOTE) || f.name.endsWith("$SAVE_NOTE.part") || f.name.endsWith("$OPEN_NOTE.part") } ?: continue
@@ -678,7 +686,7 @@ class FileRepository(
                 note.delete()
             }
         }
-        return recovered
+        recovered
     }
 
     private fun sameContent(file: File, local: FileLocalEntity?): Boolean {

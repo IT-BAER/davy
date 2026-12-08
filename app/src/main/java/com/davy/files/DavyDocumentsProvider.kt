@@ -1,7 +1,9 @@
 package com.davy.files
 
+import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.database.Cursor
+import android.database.SQLException
 import android.database.MatrixCursor
 import android.os.Bundle
 import android.graphics.Point
@@ -35,6 +37,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import timber.log.Timber
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -311,11 +314,7 @@ class DavyDocumentsProvider : DocumentsProvider() {
                 }
                 // Closed cleanly: a complete save, recovered at the next start if this process dies before it is queued.
                 repository.armSave(temp)
-                scope.launch {
-                    repository.recordPendingUpload(accountId, path, baseEtag, temp)
-                    FileUploadWorker.enqueue(context, accountId, path, temp, baseEtag)
-                    repository.saveQueued(temp)
-                }
+                scope.launch { repository.queueSave(context, accountId, path, baseEtag, temp) }
             }
         } catch (e: Throwable) {
             // No descriptor was handed out, so nothing was saved.
@@ -383,4 +382,39 @@ class DavyDocumentsProvider : DocumentsProvider() {
             return "$name.$ext"
         }
     }
+}
+
+/**
+ * Queues the upload of a closed save; its armed note goes only once the job is queued. A failure (full
+ * storage, WorkManager) keeps the note and hands the save to recovery, which the next pin sync or start runs.
+ */
+internal suspend fun FileRepository.queueSave(
+    context: Context,
+    accountId: Long,
+    path: String,
+    baseEtag: String?,
+    temp: File,
+) {
+    try {
+        recordPendingUpload(accountId, path, baseEtag, temp)
+        FileUploadWorker.enqueue(context, accountId, path, temp, baseEtag)
+        saveQueued(temp)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: SQLException) {
+        queueFailed(e, path, temp)
+    } catch (e: IOException) {
+        queueFailed(e, path, temp)
+    } catch (e: IllegalStateException) {
+        queueFailed(e, path, temp)
+    }
+}
+
+private fun FileRepository.queueFailed(
+    e: Exception,
+    path: String,
+    temp: File,
+) {
+    Timber.w(e, "Queuing the save of %s failed, recovery queues it later", path)
+    releaseSave(temp)
 }

@@ -6,7 +6,13 @@ import com.davy.data.local.entity.FileLocalEntity
 import com.davy.data.local.entity.FilePinEntity
 import com.davy.data.remote.webdav.DavAuth
 import com.davy.data.remote.webdav.WebDavFileClient
+import com.davy.files.FileUploadWorker
+import com.davy.files.queueSave
 import com.google.common.truth.Truth.assertThat
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -248,6 +254,25 @@ class FileRepositoryTest {
         fourth.recordPendingUpload(1, "c.txt", null, queued)
         fourth.saveQueued(queued)
         assertThat(repo().recoverSaves(setOf(1))).isEmpty()
+    }
+
+    @Test
+    fun `RV8-M1 a closed save this process could not queue is recovered without a restart`() = runTest {
+        val repo = repo()
+        val saved = repo.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("edit") }
+        repo.armSave(saved)
+        mockkObject(FileUploadWorker)
+        try {
+            every { FileUploadWorker.enqueue(any(), any(), any(), any(), any(), any()) } throws IllegalStateException("no WorkManager")
+            repo.queueSave(mockk(), 1, "docs/a.txt", "\"e0\"", saved)
+        } finally {
+            unmockkObject(FileUploadWorker)
+        }
+
+        val recovered = repo.recoverSaves(setOf(1))
+
+        assertThat(recovered.map { it.path to it.file.path }).containsExactly("docs/a.txt" to saved.path)
+        assertThat(File(dao.getLocal(1, "docs/a.txt")!!.localPath).readText()).isEqualTo("edit")
     }
 
     @Test

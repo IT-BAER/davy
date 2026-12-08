@@ -1,6 +1,7 @@
 package com.davy.files
 
 import android.content.Context
+import android.database.SQLException
 import androidx.hilt.work.HiltWorker
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -42,6 +43,7 @@ class PinSyncWorker @AssistedInject constructor(
         val manual = inputData.getBoolean(KEY_MANUAL, false)
         var failed = false
         for (id in ids) {
+            recoverSaves(id)
             try {
                 val result = repository.syncPins(id)
                 result.dirty.forEach { local ->
@@ -61,6 +63,19 @@ class PinSyncWorker @AssistedInject constructor(
         }
         runCatching { repository.evict() }
         return if (failed && runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.success()
+    }
+
+    /** Closed saves that were never queued, from this process or a dead one, go to the upload queue. */
+    private suspend fun recoverSaves(accountId: Long) {
+        try {
+            repository.recoverSaves(setOf(accountId)).forEach { save ->
+                FileUploadWorker.enqueue(applicationContext, save.accountId, save.path, save.file, save.baseEtag)
+            }
+        } catch (e: SQLException) {
+            Timber.w(e, "Recovering saves of account %d failed", accountId)
+        } catch (e: IOException) {
+            Timber.w(e, "Recovering saves of account %d failed", accountId)
+        }
     }
 
     companion object {
