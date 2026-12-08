@@ -7,6 +7,8 @@ import com.davy.data.local.entity.FilePinEntity
 import com.davy.data.remote.webdav.DavAuth
 import com.davy.data.remote.webdav.WebDavFileClient
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
@@ -44,14 +46,18 @@ class FileRepositoryTest {
     @AfterEach
     fun tearDown() = server.shutdown()
 
-    private fun repo(basePath: String = "/dav/", chunkThreshold: Long = 10L * 1024 * 1024): FileRepository {
+    private fun repo(
+        basePath: String = "/dav/",
+        chunkThreshold: Long = 10L * 1024 * 1024,
+        uploadWaiting: suspend (Long, String) -> Boolean = { _, _ -> true }
+    ): FileRepository {
         val account = FilesAccount(1, "Test", server.url(basePath), DavAuth("alice", "secret"))
         val source = object : FilesAccountSource {
             override suspend fun get(accountId: Long) = account.takeIf { accountId == 1L }
             override suspend fun all() = listOf(account)
         }
         val dirs = FileCacheDirs(File(tmp, "cache"), File(tmp, "pins"), File(tmp, "uploads"))
-        return FileRepository(dao, source, WebDavFileClient(OkHttpClient()), dirs, clock, chunkThreshold, chunkSize = 10)
+        return FileRepository(dao, source, WebDavFileClient(OkHttpClient()), dirs, clock, chunkThreshold, chunkSize = 10, uploadWaiting = uploadWaiting)
     }
 
     private fun multistatus(vararg items: String) = MockResponse().setResponseCode(207)
@@ -219,6 +225,30 @@ class FileRepositoryTest {
     }
 
     @Test
+    fun `R2 a save while a download records its copy keeps the unsent edit`() = runTest {
+        val repo = repo()
+        repo.recordLocal(1, "a.txt", "\"o\"", File(tmp, "old").apply { writeText("old") })
+        val paused = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        // The download reads the clean row, then the save runs before it writes.
+        dao.afterGetLocal = { paused.complete(Unit); gate.await() }
+        val downloaded = File(tmp, "downloaded").apply { writeText("server") }
+        val download = async { repo.recordLocal(1, "a.txt", "\"s\"", downloaded, download = true) }
+        paused.await()
+        dao.afterGetLocal = null
+
+        val edit = File(tmp, "edit").apply { writeText("mine") }
+        val save = async { repo.recordPendingUpload(1, "a.txt", "\"s\"", edit) }
+        gate.complete(Unit)
+        download.await()
+        save.await()
+
+        val local = dao.getLocal(1, "a.txt")!!
+        assertThat(local.dirty).isTrue()
+        assertThat(File(local.localPath).readText()).isEqualTo("mine")
+    }
+
+    @Test
     fun `a conflict upload clears the pending record of the original path`() = runTest {
         val repo = repo()
         val pending = File(tmp, "pending").apply { writeText("mine") }
@@ -289,6 +319,25 @@ class FileRepositoryTest {
         assertThat(dao.getLocal(1, "docs/sub/a.txt")!!.dirty).isTrue()
         assertThat(dao.getLocal(1, "new.txt")!!.dirty).isTrue()
         assertThat(edit.exists()).isTrue()
+    }
+
+    @Test
+    fun `R1 an unsent edit with no upload waiting moves with its folder`() = runTest {
+        val repo = repo(uploadWaiting = { _, _ -> false })
+        val edit = File(tmp, "edit").apply { writeText("e") }
+        dao.upsertEntries(listOf(FileEntryEntity(accountId = 1, path = "docs", parentPath = "", name = "docs", isDir = true)))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/sub/a.txt", etag = "\"a\"", localPath = edit.path, size = 1, dirty = true))
+        server.enqueue(MockResponse().setResponseCode(201))
+
+        assertThat(repo.rename(1, "docs", "papers")).isEqualTo("papers")
+
+        val moved = dao.getLocal(1, "papers/sub/a.txt")!!
+        assertThat(moved.dirty).isTrue()
+        assertThat(moved.localPath).isEqualTo(edit.path)
+        assertThat(edit.exists()).isTrue()
+        // A job queued for the old path just after the move finds no edit of its own there.
+        assertThat(repo.isPendingUpload(1, "docs/sub/a.txt", edit)).isFalse()
+        assertThat(repo.isPendingUpload(1, "papers/sub/a.txt", edit)).isTrue()
     }
 
     @Test
@@ -751,7 +800,13 @@ private class FakeFileDao : FileDao {
     override suspend fun getLocals(accountId: Long) = locals.filter { it.accountId == accountId }
     override suspend fun deletePins(accountId: Long) { pins.removeAll { it.accountId == accountId } }
 
-    override suspend fun getLocal(accountId: Long, path: String) = locals.firstOrNull { it.accountId == accountId && it.path == path }
+    /** Runs after getLocal has read its row, so a test can pause a repository call there. */
+    var afterGetLocal: (suspend () -> Unit)? = null
+    override suspend fun getLocal(accountId: Long, path: String): FileLocalEntity? {
+        val local = locals.firstOrNull { it.accountId == accountId && it.path == path }
+        afterGetLocal?.invoke()
+        return local
+    }
     override suspend fun upsertLocal(local: FileLocalEntity) = upsert(locals, local, { it.id }, { it.accountId to it.path }, { e, id -> e.copy(id = id) })
     override suspend fun deleteLocal(id: Long) { locals.removeAll { it.id == id } }
     override suspend fun getLocalSubtree(accountId: Long, path: String) = locals.filter { it.accountId == accountId && under(it.path, path) }

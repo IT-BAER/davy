@@ -15,9 +15,9 @@ import javax.inject.Singleton
 /**
  * Certificate pins accepted by the user, looked up by host.
  *
- * A pin lives in the account's certificate_fingerprint column and covers the hosts of the
- * account's server URL and files URL. While an account is being created, the accepted
- * fingerprint is held here until [consumeAccepted] moves it into the new account.
+ * An account pins its server host (certificate_fingerprint) and, when it differs, its files host
+ * (files_certificate_fingerprint). While an account or files URL is being set up, the accepted
+ * fingerprint is held here until [consumeAccepted] moves it into the account.
  */
 @Singleton
 class CertificatePins @Inject constructor(
@@ -30,9 +30,7 @@ class CertificatePins @Inject constructor(
     // Blocking DB read: runs only inside a TLS handshake the platform already rejected.
     override fun pinsForHost(host: String): Set<String> {
         val h = host.lowercase()
-        val stored = accountDao.getPinnedBlocking()
-            .filter { h in it.hosts() }
-            .mapNotNull { it.certificateFingerprint }
+        val stored = accountDao.getPinnedBlocking().flatMap { it.pinsForHost(h) }
         return (stored + listOfNotNull(accepted[h])).toSet()
     }
 
@@ -72,4 +70,13 @@ class CertificatePins @Inject constructor(
 
     private fun AccountEntity.hosts(): Set<String> =
         listOfNotNull(serverUrl, filesUrl).mapNotNull { it.toHttpUrlOrNull()?.host?.lowercase() }.toSet()
+}
+
+/** Pins of this account for [host]: the account pin on the server host, the files pin (else the account pin) on the files host. */
+internal fun AccountEntity.pinsForHost(host: String): Set<String> {
+    val h = host.lowercase()
+    val pins = mutableSetOf<String>()
+    if (h == serverUrl.toHttpUrlOrNull()?.host) certificateFingerprint?.let { pins += it }
+    if (h == filesUrl?.toHttpUrlOrNull()?.host) (filesCertificateFingerprint ?: certificateFingerprint)?.let { pins += it }
+    return pins
 }

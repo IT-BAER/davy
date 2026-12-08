@@ -18,6 +18,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -98,7 +100,9 @@ class FileRepository(
     private val chunkThreshold: Long = CHUNK_THRESHOLD,
     private val chunkSize: Long = ChunkedUploader.DEFAULT_CHUNK_SIZE,
     private val io: CoroutineDispatcher = Dispatchers.IO,
-    private val cacheLimit: () -> Long = { DEFAULT_CACHE_LIMIT }
+    private val cacheLimit: () -> Long = { DEFAULT_CACHE_LIMIT },
+    /** True while an upload of the path is queued or running; such a file must not move. */
+    private val uploadWaiting: suspend (accountId: Long, path: String) -> Boolean = { _, _ -> true }
 ) {
     private class Failure(val at: Long, val message: String?)
 
@@ -114,6 +118,9 @@ class FileRepository(
     private val searchSupport = ConcurrentHashMap<Long, Pair<HttpUrl, Boolean>>()
     /** Thumbnail keys Nextcloud answered with 404; process lifetime, so new preview providers count after a restart. */
     private val noPreview = ConcurrentHashMap.newKeySet<String>()
+
+    /** Guards every read-then-write of local rows, so a save never interleaves with a download, adoption or cleanup. Not reentrant; no network call under it. */
+    private val localLock = Mutex()
 
     suspend fun account(accountId: Long): FilesAccount =
         accounts.get(accountId) ?: throw FileNotFoundException("No file account $accountId")
@@ -247,9 +254,11 @@ class FileRepository(
 
     private suspend fun transfer(accountId: Long, from: String, to: String, copy: Boolean): String {
         require(from != "") { "The root cannot be moved" }
-        // Queued uploads carry their path; the destination's local rows are replaced below.
-        val pending = (if (copy) emptyList() else fileDao.getLocalSubtree(accountId, from)) + fileDao.getLocalSubtree(accountId, to)
-        pending.firstOrNull { it.dirty }?.let { throw UploadPendingException(it.path.substringAfterLast('/')) }
+        // A queued upload carries its path; an edit with none waiting (refused, Files off) moves along.
+        // Local rows at the destination are deleted below, so any unsent edit there blocks.
+        val moving = if (copy) emptyList() else fileDao.getLocalSubtree(accountId, from).filter { it.dirty && uploadWaiting(accountId, it.path) }
+        val pending = moving + fileDao.getLocalSubtree(accountId, to).filter { it.dirty }
+        pending.firstOrNull()?.let { throw UploadPendingException(it.path.substringAfterLast('/')) }
         val account = account(accountId)
         val dir = fileDao.getEntry(accountId, from)?.isDir ?: false
         val fromUrl = DavPaths.urlFor(account.filesUrl, from, dir)
@@ -401,7 +410,7 @@ class FileRepository(
      * After an upload: [file] becomes the cached copy of [path] when the new ETag is known.
      * Otherwise it is deleted together with any older copy, so no stale copy is served.
      */
-    suspend fun adoptUpload(accountId: Long, path: String, etag: String?, file: File, originalPath: String = path): File? {
+    suspend fun adoptUpload(accountId: Long, path: String, etag: String?, file: File, originalPath: String = path): File? = localLock.withLock {
         if (originalPath != path) {
             // The content went to a conflict copy; the original keeps no pending record of it.
             fileDao.getLocal(accountId, originalPath)?.takeIf { it.localPath == file.path }?.let { fileDao.deleteLocal(it.id) }
@@ -410,7 +419,7 @@ class FileRepository(
         if (old != null && old.dirty && old.localPath != file.path) {
             // A newer save of this file is waiting for its own upload; it wins.
             file.delete()
-            return null
+            return@withLock null
         }
         if (etag == null) {
             fileDao.getLocal(accountId, path)?.let { old ->
@@ -418,11 +427,11 @@ class FileRepository(
                 fileDao.deleteLocal(old.id)
             }
             file.delete()
-            return null
+            return@withLock null
         }
         val target = if (old?.pinned ?: isPinned(accountId, path)) newPinFile(accountId) else newCacheFile(accountId)
         moveFile(file, target)
-        return File(recordLocal(accountId, path, etag, target).localPath)
+        File(recordLocalLocked(accountId, path, etag, target, dirty = false, pinned = null, download = false).localPath)
     }
 
     private fun moveFile(from: File, to: File): File {
@@ -443,6 +452,10 @@ class FileRepository(
     suspend fun recordPendingUpload(accountId: Long, path: String, baseEtag: String?, file: File) =
         recordLocal(accountId, path, baseEtag, file, dirty = true)
 
+    /** True while [file] is still the unsent edit of [path]; false once it moved with a rename or was replaced. */
+    suspend fun isPendingUpload(accountId: Long, path: String, file: File): Boolean =
+        fileDao.getLocal(accountId, path)?.localPath == file.path
+
     /** A file for content waiting to be uploaded; outside the cache, so the system does not clear it. */
     fun newUploadFile(accountId: Long): File =
         File(dirs.uploads, "$accountId/${UUID.randomUUID()}").also { it.parentFile?.mkdirs() }
@@ -452,7 +465,10 @@ class FileRepository(
      * A pinned copy moves out of the cache folder, which the system may clear. A [download] that
      * finishes after a save loses to the unsent edit: the downloaded file goes, the edit stays.
      */
-    suspend fun recordLocal(accountId: Long, path: String, etag: String?, file: File, dirty: Boolean = false, pinned: Boolean? = null, download: Boolean = false): FileLocalEntity {
+    suspend fun recordLocal(accountId: Long, path: String, etag: String?, file: File, dirty: Boolean = false, pinned: Boolean? = null, download: Boolean = false): FileLocalEntity =
+        localLock.withLock { recordLocalLocked(accountId, path, etag, file, dirty, pinned, download) }
+
+    private suspend fun recordLocalLocked(accountId: Long, path: String, etag: String?, file: File, dirty: Boolean, pinned: Boolean?, download: Boolean): FileLocalEntity {
         val old = fileDao.getLocal(accountId, path)
         if (download && old != null && old.dirty && old.localPath != file.path) {
             file.delete()
@@ -471,7 +487,7 @@ class FileRepository(
     }
 
     /** Deletes least recently used unpinned copies until they fit in [limitBytes]. Returns the count. */
-    suspend fun evict(limitBytes: Long = cacheLimit()): Int {
+    suspend fun evict(limitBytes: Long = cacheLimit()): Int = localLock.withLock {
         var total = fileDao.unpinnedSize()
         var count = 0
         for (local in fileDao.getUnpinnedByAge()) {
@@ -482,11 +498,11 @@ class FileRepository(
             total -= local.size
             count++
         }
-        return count
+        count
     }
 
     /** Deletes the unpinned copies and thumbnails of one account, except unsent edits. Returns the copy count. */
-    suspend fun clearCache(accountId: Long): Int {
+    suspend fun clearCache(accountId: Long): Int = localLock.withLock {
         File(dirs.cache, "$accountId/$THUMBS").deleteRecursively()
         var count = 0
         for (local in fileDao.getUnpinnedByAge()) {
@@ -495,7 +511,7 @@ class FileRepository(
             fileDao.deleteLocal(local.id)
             count++
         }
-        return count
+        count
     }
 
     /**
@@ -505,10 +521,12 @@ class FileRepository(
     suspend fun forgetServer(accountId: Long) {
         fileDao.deleteEntries(accountId)
         fileDao.deletePins(accountId)
-        for (local in fileDao.getLocals(accountId)) {
-            if (local.dirty) continue
-            File(local.localPath).delete()
-            fileDao.deleteLocal(local.id)
+        localLock.withLock {
+            for (local in fileDao.getLocals(accountId)) {
+                if (local.dirty) continue
+                File(local.localPath).delete()
+                fileDao.deleteLocal(local.id)
+            }
         }
         File(dirs.cache, "$accountId/$THUMBS").deleteRecursively()
         val prefix = "$accountId/"
@@ -556,10 +574,13 @@ class FileRepository(
 
     private fun covered(pins: List<FilePinEntity>, path: String) = pins.any { path == it.path || path.startsWith(it.path + "/") }
 
-    private suspend fun setPinned(local: FileLocalEntity, pinned: Boolean) {
-        val file = File(local.localPath)
-        val stored = if (pinned && !local.dirty && file.isIn(dirs.cache)) moveFile(file, newPinFile(local.accountId)) else file
-        fileDao.upsertLocal(local.copy(localPath = stored.path, pinned = pinned))
+    private suspend fun setPinned(stale: FileLocalEntity, pinned: Boolean) {
+        localLock.withLock {
+            val local = fileDao.getLocal(stale.accountId, stale.path) ?: return
+            val file = File(local.localPath)
+            val stored = if (pinned && !local.dirty && file.isIn(dirs.cache)) moveFile(file, newPinFile(local.accountId)) else file
+            fileDao.upsertLocal(local.copy(localPath = stored.path, pinned = pinned))
+        }
     }
 
     /**
@@ -613,12 +634,15 @@ class FileRepository(
                 else if (ensurePinnedCopy(accountId, child)) downloaded++
             }
         }
-        var removed = 0
-        for (local in fileDao.getLocalSubtree(accountId, root)) {
-            if (local.path == root || local.path in onServer || local.dirty) continue
-            File(local.localPath).delete()
-            fileDao.deleteLocal(local.id)
-            removed++
+        val removed = localLock.withLock {
+            var count = 0
+            for (local in fileDao.getLocalSubtree(accountId, root)) {
+                if (local.path == root || local.path in onServer || local.dirty) continue
+                File(local.localPath).delete()
+                fileDao.deleteLocal(local.id)
+                count++
+            }
+            count
         }
         return downloaded to removed
     }
@@ -635,13 +659,13 @@ class FileRepository(
         return true
     }
 
-    private suspend fun dropCopies(accountId: Long, path: String): Int {
+    private suspend fun dropCopies(accountId: Long, path: String): Int = localLock.withLock {
         val doomed = fileDao.getLocalSubtree(accountId, path).filter { !it.dirty }
         doomed.forEach { local ->
             File(local.localPath).delete()
             fileDao.deleteLocal(local.id)
         }
-        return doomed.size
+        doomed.size
     }
 
     /** Total size below a folder: the server's folder size when it reports one (Nextcloud), else a walk. */
@@ -757,9 +781,11 @@ class FileRepository(
     private suspend fun forgetSubtree(accountId: Long, path: String, deleteFiles: Boolean) {
         fileDao.deleteEntrySubtree(accountId, path)
         if (!deleteFiles) return
-        fileDao.getLocalSubtree(accountId, path).forEach { local ->
-            File(local.localPath).delete()
-            fileDao.deleteLocal(local.id)
+        localLock.withLock {
+            fileDao.getLocalSubtree(accountId, path).forEach { local ->
+                File(local.localPath).delete()
+                fileDao.deleteLocal(local.id)
+            }
         }
         fileDao.deletePinSubtree(accountId, path)
     }

@@ -8,6 +8,7 @@ import com.davy.data.repository.FileCacheDirs
 import com.davy.data.repository.FileRepository
 import com.davy.data.repository.FilesAccountSource
 import com.davy.files.FileCacheSettings
+import com.davy.files.FileUploadWorker
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -42,6 +43,10 @@ abstract class FilesModule {
             source: FilesAccountSource,
             client: WebDavFileClient,
             dirs: FileCacheDirs
-        ) = FileRepository(fileDao, source, client, dirs, cacheLimit = { FileCacheSettings.limitBytes(context) })
+        ) = FileRepository(
+            fileDao, source, client, dirs,
+            cacheLimit = { FileCacheSettings.limitBytes(context) },
+            uploadWaiting = { accountId, path -> FileUploadWorker.uploadWaiting(context, accountId, path) }
+        )
     }
 }

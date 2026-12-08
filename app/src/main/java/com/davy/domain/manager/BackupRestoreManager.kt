@@ -343,6 +343,7 @@ class BackupRestoreManager @Inject constructor(
             put("filesEnabled", account.filesEnabled)
             put("filesUrl", account.filesUrl ?: JSONObject.NULL)
             put("filesPinsWifiOnly", account.filesPinsWifiOnly)
+            put("filesCertificateFingerprint", account.filesCertificateFingerprint ?: JSONObject.NULL)
             put("filePins", JSONArray().apply {
                 fileDao.getPins(account.id).forEach { pin ->
                     put(JSONObject().apply {
@@ -466,7 +467,8 @@ class BackupRestoreManager @Inject constructor(
                 lastAuthenticatedAt = null,
                 filesEnabled = accountJson.optBoolean("filesEnabled", false),
                 filesUrl = accountJson.optString("filesUrl").takeIf { it.isNotEmpty() && it != "null" },
-                filesPinsWifiOnly = accountJson.optBoolean("filesPinsWifiOnly", false)
+                filesPinsWifiOnly = accountJson.optBoolean("filesPinsWifiOnly", false),
+                filesCertificateFingerprint = accountJson.optString("filesCertificateFingerprint").takeIf { it.isNotEmpty() && it != "null" }
             )
             
             // Save or update account (without password)

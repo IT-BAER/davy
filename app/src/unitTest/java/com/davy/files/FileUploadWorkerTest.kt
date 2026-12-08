@@ -12,6 +12,7 @@ import com.davy.ui.util.NotificationHelper
 import com.google.common.truth.Truth.assertThat
 import io.mockk.Runs
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -34,11 +35,30 @@ class FileUploadWorkerTest {
         return FileUploadWorker(mockk<Context>(relaxed = true), params, repository)
     }
 
+    /** A repository whose row at the job's path still holds the job's file. */
+    private fun pending() = mockk<FileRepository>().also {
+        coEvery { it.isPendingUpload(1, "docs/a.txt", any()) } returns true
+    }
+
+    @Test
+    fun `an edit that moved before its upload was queued is not sent to the old path`() = runTest {
+        // A rename between recordPendingUpload and enqueue: PinSyncWorker sends it at the new path.
+        val file = File(tmp, "upload").apply { writeText("edit") }
+        val repository = mockk<FileRepository>()
+        coEvery { repository.isPendingUpload(1, "docs/a.txt", file) } returns false
+
+        val result = worker(repository, file).doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        coVerify(exactly = 0) { repository.upload(any(), any(), any(), any()) }
+        assertThat(file.readText()).isEqualTo("edit")
+    }
+
     @Test
     fun `an unavailable files account keeps the saved edit`() = runTest {
         // Files switched off, no files URL or no password: the account still exists (D11).
         val file = File(tmp, "upload").apply { writeText("edit") }
-        val repository = mockk<FileRepository>()
+        val repository = pending()
         coEvery { repository.upload(1, "docs/a.txt", file, "\"e1\"") } throws FileNotFoundException("No file account 1")
 
         val result = worker(repository, file).doWork()
@@ -50,7 +70,7 @@ class FileUploadWorkerTest {
     @Test
     fun `a server refusal is marked so the pin worker does not re-send it`() = runTest {
         val file = File(tmp, "upload").apply { writeText("edit") }
-        val repository = mockk<FileRepository>()
+        val repository = pending()
         coEvery { repository.upload(1, "docs/a.txt", file, "\"e1\"") } throws DavHttpException(403, "Forbidden")
         mockkObject(NotificationHelper)
         try {
@@ -83,7 +103,7 @@ class FileUploadWorkerTest {
     @Test
     fun `an unavailable account is no refusal`() = runTest {
         val file = File(tmp, "upload").apply { writeText("edit") }
-        val repository = mockk<FileRepository>()
+        val repository = pending()
         coEvery { repository.upload(1, "docs/a.txt", file, "\"e1\"") } throws FileNotFoundException("No file account 1")
 
         assertThat(FileUploadWorker.isRefusal(worker(repository, file).doWork().outputData)).isFalse()

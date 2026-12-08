@@ -53,6 +53,8 @@ class FileUploadWorker @AssistedInject constructor(
         val baseEtag = inputData.getString(KEY_ETAG)
         // A newer save of the same file replaced this one; nothing to send.
         if (!file.exists()) return Result.success()
+        // A rename moved the edit before this job was queued; PinSyncWorker sends it at its new path.
+        if (!repository.isPendingUpload(accountId, path, file)) return Result.success()
         val name = path.substringAfterLast('/')
         if (file.length() > FileRepository.CHUNK_THRESHOLD) tryForeground(name)
         return try {
@@ -144,6 +146,12 @@ class FileUploadWorker @AssistedInject constructor(
             refusedIn(withContext(Dispatchers.IO) {
                 WorkManager.getInstance(context).getWorkInfosForUniqueWork(uniqueName(accountId, path)).get()
             })
+
+        /** True while an upload of [path] is queued or running. */
+        suspend fun uploadWaiting(context: Context, accountId: Long, path: String): Boolean =
+            withContext(Dispatchers.IO) {
+                WorkManager.getInstance(context).getWorkInfosForUniqueWork(uniqueName(accountId, path)).get()
+            }.any { !it.state.isFinished }
 
         /** Work appended behind a refused upload fails unrun and unflagged; its newer edit still goes out. */
         fun refusedIn(infos: List<WorkInfo>): Boolean =

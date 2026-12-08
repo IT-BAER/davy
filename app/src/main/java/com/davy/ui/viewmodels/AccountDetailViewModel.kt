@@ -138,7 +138,7 @@ class AccountDetailViewModel @Inject constructor(
         val account = _account.value ?: return
         _certificatePrompt.value = null
         val pending = pendingFilesInput
-        when (prompt.trustFor(account.serverUrl, account.filesUrl, pending?.second)) {
+        val updated = when (prompt.trustFor(account.serverUrl, account.filesUrl, pending?.second)) {
             com.davy.ui.components.TrustTarget.NONE -> {
                 _certificateCheck.value = CertificateCheckResult.OtherHost(prompt.host)
                 return
@@ -149,10 +149,10 @@ class AccountDetailViewModel @Inject constructor(
                 saveFilesUrl(pending!!.first)
                 return
             }
-            com.davy.ui.components.TrustTarget.ACCOUNT -> Unit
+            com.davy.ui.components.TrustTarget.SERVER -> account.copy(certificateFingerprint = prompt.fingerprint)
+            com.davy.ui.components.TrustTarget.FILES -> account.copy(filesCertificateFingerprint = prompt.fingerprint)
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val updated = account.copy(certificateFingerprint = prompt.fingerprint)
             accountRepository.update(updated)
             _account.value = updated
             syncManager.syncNow(account.id)
@@ -170,7 +170,7 @@ class AccountDetailViewModel @Inject constructor(
     fun removeCertificatePin() {
         val account = _account.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val updated = account.copy(certificateFingerprint = null)
+            val updated = account.copy(certificateFingerprint = null, filesCertificateFingerprint = null)
             accountRepository.update(updated)
             _account.value = updated
         }
@@ -201,7 +201,7 @@ class AccountDetailViewModel @Inject constructor(
             try {
                 val url = filesDiscovery.discoverNextcloud(account.serverUrl, DavAuth(account.username, password))
                 if (url != null) {
-                    saveAccount(account.copy(filesEnabled = true, filesUrl = url.toString()))
+                    saveAccount(account.withFilesUrl(url.toString(), accepted = null))
                     _filesSetup.value = FilesSetupState.Idle
                 } else {
                     _filesSetup.value = FilesSetupState.NeedsUrl(null)
@@ -234,10 +234,7 @@ class AccountDetailViewModel @Inject constructor(
                 val filesUrl = filesDiscovery.validate(url, DavAuth(account.username, password))
                 pendingFilesInput = null
                 val current = _account.value ?: account
-                // The account holds one fingerprint: an existing server pin stays, and a new
-                // files host is then trusted only until the app restarts.
-                val pin = current.certificateFingerprint ?: certificatePins.consumeAccepted(filesUrl.toString())
-                saveAccount(current.copy(filesEnabled = true, filesUrl = filesUrl.toString(), certificateFingerprint = pin))
+                saveAccount(current.withFilesUrl(filesUrl.toString(), certificatePins.consumeAccepted(filesUrl.toString())))
                 _filesSetup.value = FilesSetupState.Idle
             } catch (e: FilesUrlException) {
                 pendingFilesInput = null

@@ -68,7 +68,7 @@ import com.davy.data.local.entity.WebCalSubscriptionEntity
         FileLocalEntity::class,
         FilePinEntity::class
     ],
-    version = 20,
+    version = 21,
     autoMigrations = [
         AutoMigration(from = 14, to = 15)
     ],
@@ -328,6 +328,13 @@ abstract class DavyDatabase : RoomDatabase() {
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_file_local_account_id_path` ON `file_local` (`account_id`, `path`)")
                 db.execSQL("CREATE TABLE IF NOT EXISTS `file_pins` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `account_id` INTEGER NOT NULL, `path` TEXT NOT NULL, `is_dir` INTEGER NOT NULL, `created_at` INTEGER NOT NULL, FOREIGN KEY(`account_id`) REFERENCES `accounts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )")
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_file_pins_account_id_path` ON `file_pins` (`account_id`, `path`)")
+            }
+        }
+
+        /** Version 20 to 21: a second certificate pin for a files host that is not the server host. */
+        val MIGRATION_20_21 = object : Migration(20, 21) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE accounts ADD COLUMN files_certificate_fingerprint TEXT")
             }
         }
     }

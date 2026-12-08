@@ -24,8 +24,10 @@ class CertificatePromptTest {
         val files = "https://files.example.org/dav/"
         val typed = "https://other.example.net/webdav/"
 
-        assertThat(prompt("dav.example.org").trustFor(server, files, pendingFilesUrl = typed)).isEqualTo(TrustTarget.ACCOUNT)
-        assertThat(prompt("files.example.org").trustFor(server, files, pendingFilesUrl = null)).isEqualTo(TrustTarget.ACCOUNT)
+        assertThat(prompt("dav.example.org").trustFor(server, files, pendingFilesUrl = typed)).isEqualTo(TrustTarget.SERVER)
+        assertThat(prompt("files.example.org").trustFor(server, files, pendingFilesUrl = null)).isEqualTo(TrustTarget.FILES)
+        // One host for both: the server pin covers it.
+        assertThat(prompt("dav.example.org").trustFor(server, "https://dav.example.org/webdav/", pendingFilesUrl = null)).isEqualTo(TrustTarget.SERVER)
         assertThat(prompt("other.example.net").trustFor(server, files, pendingFilesUrl = typed)).isEqualTo(TrustTarget.PENDING_FILES_URL)
         assertThat(prompt("other.example.net").trustFor(server, files, pendingFilesUrl = null)).isEqualTo(TrustTarget.NONE)
         assertThat(prompt("redirect.example.net").trustFor(server, null, pendingFilesUrl = typed)).isEqualTo(TrustTarget.NONE)

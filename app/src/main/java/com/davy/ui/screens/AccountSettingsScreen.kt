@@ -1663,6 +1663,14 @@ private fun ServerCertificateSection(
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
+    val filesFingerprint = account.filesCertificateFingerprint
+    if (filesFingerprint != null) {
+        Text(
+            text = stringResource(id = com.davy.R.string.certificate_files_pinned, filesFingerprint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
     check?.let { result ->
         Text(
             text = when (result) {
@@ -1677,7 +1685,7 @@ private fun ServerCertificateSection(
         OutlinedButton(onClick = { viewModel.clearCertificateCheck(); viewModel.checkServerCertificate() }) {
             Text(stringResource(id = com.davy.R.string.certificate_check))
         }
-        if (fingerprint != null) {
+        if (fingerprint != null || filesFingerprint != null) {
             TextButton(onClick = viewModel::removeCertificatePin) {
                 Text(stringResource(id = com.davy.R.string.certificate_remove_pin))
             }

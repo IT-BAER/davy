@@ -22,8 +22,10 @@ import java.text.DateFormat
 
 /** Where an accepted certificate goes. */
 enum class TrustTarget {
-    /** The account's pin: the host is its server or files host. */
-    ACCOUNT,
+    /** The account pin: the host is the server host (and maybe the files host too). */
+    SERVER,
+    /** The files pin: the host is the files host only. */
+    FILES,
     /** Memory only, until the files URL being validated on this host is saved with it. */
     PENDING_FILES_URL,
     /** Not trusted: no host of the account, for example a redirect target. */
@@ -45,7 +47,8 @@ data class CertificatePrompt(
 
     /** The account's own hosts win; a files URL the user typed comes next, any other host gets nothing. */
     fun trustFor(serverUrl: String?, filesUrl: String?, pendingFilesUrl: String?): TrustTarget = when {
-        isForHostOf(listOf(serverUrl, filesUrl)) -> TrustTarget.ACCOUNT
+        isForHostOf(listOf(serverUrl)) -> TrustTarget.SERVER
+        isForHostOf(listOf(filesUrl)) -> TrustTarget.FILES
         isForHostOf(listOf(pendingFilesUrl)) -> TrustTarget.PENDING_FILES_URL
         else -> TrustTarget.NONE
     }

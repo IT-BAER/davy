@@ -748,6 +748,7 @@
     <string name="certificate_section_title">Serverzertifikat</string>
     <string name="certificate_pinned">Selbst signiertes Zertifikat vertraut
 SHA-256 %1$s</string>
+    <string name="certificate_files_pinned">Dateien-Host: selbst signiertes Zertifikat vertraut\nSHA-256 %1$s</string>
     <string name="certificate_system">Vom System vertraut</string>
     <string name="certificate_check">Serverzertifikat prüfen</string>
     <string name="certificate_check_ok">Das Serverzertifikat ist vertrauenswürdig.</string>

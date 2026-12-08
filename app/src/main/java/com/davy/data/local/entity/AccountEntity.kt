@@ -78,7 +78,11 @@ data class AccountEntity(
 
     /** Offline pins refresh only on unmetered networks. */
     @ColumnInfo(name = "files_pins_wifi_only", defaultValue = "0")
-    val filesPinsWifiOnly: Boolean = false
+    val filesPinsWifiOnly: Boolean = false,
+
+    /** Pinned self-signed certificate of the files host, when that is not the server host. */
+    @ColumnInfo(name = "files_certificate_fingerprint")
+    val filesCertificateFingerprint: String? = null
 )
 
 /**
