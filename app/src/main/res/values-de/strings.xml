@@ -752,6 +752,7 @@ SHA-256 %1$s</string>
     <string name="certificate_check">Serverzertifikat prüfen</string>
     <string name="certificate_check_ok">Das Serverzertifikat ist vertrauenswürdig.</string>
     <string name="certificate_check_failed">Prüfung fehlgeschlagen: %1$s</string>
+    <string name="certificate_other_host">Nicht vertraut: %1$s ist weder der Server noch die Dateien-Adresse dieses Kontos.</string>
     <string name="certificate_remove_pin">Vertrauen entfernen</string>
     <string name="files_only_account">Nur Dateien (WebDAV)</string>
     <string name="files_only_account_description">Serverdateien in der Dateien-App, ohne Kalender und Kontakte</string>
@@ -772,7 +773,7 @@ SHA-256 %1$s</string>
     <string name="file_conflict_title">Als Konfliktkopie gespeichert</string>
     <string name="file_conflict_text">\"%1$s\" hat sich auf dem Server geändert, während du es bearbeitet hast. Deine Version ist als \"%2$s\" im selben Ordner gespeichert.</string>
     <string name="file_upload_failed_title">Hochladen fehlgeschlagen</string>
-    <string name="file_upload_failed_text">\"%1$s\" konnte nicht auf dem Server gespeichert werden (%2$s). Deine Version bleibt auf diesem Gerät und DAVy versucht es beim nächsten Sync erneut.</string>
+    <string name="file_upload_failed_text">\"%1$s\" konnte nicht auf dem Server gespeichert werden (%2$s). Deine Version bleibt auf diesem Gerät. DAVy sendet sie erneut, wenn du die Datei wieder speicherst oder auf „Jetzt synchronisieren“ tippst.</string>
     <string name="file_transfer_channel">Dateiübertragungen</string>
     <string name="file_uploading">%1$s wird hochgeladen</string>
     <string name="files_tab">Dateien</string>

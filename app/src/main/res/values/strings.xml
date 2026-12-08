@@ -791,6 +791,7 @@ SHA-256 %1$s</string>
     <string name="certificate_check">Check server certificate</string>
     <string name="certificate_check_ok">The server certificate is trusted.</string>
     <string name="certificate_check_failed">Check failed: %1$s</string>
+    <string name="certificate_other_host">Not trusted: %1$s is neither the server nor the files address of this account.</string>
     <string name="certificate_remove_pin">Remove trust</string>
     <string name="files_only_account">Files only (WebDAV)</string>
     <string name="files_only_account_description">Server files in the Files app, without calendars or contacts</string>
@@ -811,7 +812,7 @@ SHA-256 %1$s</string>
     <string name="file_conflict_title">Saved as a conflict copy</string>
     <string name="file_conflict_text">\"%1$s\" changed on the server while you edited it. Your version is saved as \"%2$s\" in the same folder.</string>
     <string name="file_upload_failed_title">Upload failed</string>
-    <string name="file_upload_failed_text">\"%1$s\" could not be saved to the server (%2$s). Your version is kept on this device and DAVy tries again with the next sync.</string>
+    <string name="file_upload_failed_text">\"%1$s\" could not be saved to the server (%2$s). Your version is kept on this device. DAVy sends it again when you save the file again or tap Sync Now.</string>
     <string name="file_transfer_channel">File transfers</string>
     <string name="file_uploading">Uploading %1$s</string>
     <string name="files_tab">Files</string>

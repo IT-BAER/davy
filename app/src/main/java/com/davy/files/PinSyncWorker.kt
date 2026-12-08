@@ -39,11 +39,14 @@ class PinSyncWorker @AssistedInject constructor(
     override suspend fun doWork(): Result {
         val accountId = inputData.getLong(KEY_ACCOUNT, ALL)
         val ids = if (accountId == ALL) accounts.all().map { it.id } else listOf(accountId)
+        val manual = inputData.getBoolean(KEY_MANUAL, false)
         var failed = false
         for (id in ids) {
             try {
                 val result = repository.syncPins(id)
                 result.dirty.forEach { local ->
+                    // A refused edit (401, 403, ...) waits for the user: a new save or "Sync now", not each interval.
+                    if (!manual && FileUploadWorker.lastUploadRefused(applicationContext, id, local.path)) return@forEach
                     FileUploadWorker.enqueue(applicationContext, id, local.path, File(local.localPath), local.etag, retry = true)
                 }
                 if (result.downloaded > 0 || result.removed > 0) {
@@ -62,6 +65,7 @@ class PinSyncWorker @AssistedInject constructor(
 
     companion object {
         private const val KEY_ACCOUNT = "account_id"
+        private const val KEY_MANUAL = "manual"
         private const val ALL = -1L
         private const val MAX_ATTEMPTS = 3
 
@@ -88,10 +92,10 @@ class PinSyncWorker @AssistedInject constructor(
             WorkManager.getInstance(context).cancelUniqueWork(periodicName(accountId))
         }
 
-        /** One run now; [accountId] null covers every account with files. */
+        /** One run now; [accountId] null covers every account with files. It also re-sends refused edits. */
         fun runNow(context: Context, accountId: Long?, wifiOnly: Boolean = false) {
             val request = OneTimeWorkRequestBuilder<PinSyncWorker>()
-                .setInputData(workDataOf(KEY_ACCOUNT to (accountId ?: ALL)))
+                .setInputData(workDataOf(KEY_ACCOUNT to (accountId ?: ALL), KEY_MANUAL to true))
                 .setConstraints(constraints(wifiOnly))
                 .build()
             WorkManager.getInstance(context)

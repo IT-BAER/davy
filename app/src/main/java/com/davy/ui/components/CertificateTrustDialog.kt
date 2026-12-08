@@ -17,7 +17,18 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.davy.R
 import com.davy.data.remote.tls.UntrustedCertificateException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.text.DateFormat
+
+/** Where an accepted certificate goes. */
+enum class TrustTarget {
+    /** The account's pin: the host is its server or files host. */
+    ACCOUNT,
+    /** Memory only, until the files URL being validated on this host is saved with it. */
+    PENDING_FILES_URL,
+    /** Not trusted: no host of the account, for example a redirect target. */
+    NONE
+}
 
 /** What the user sees before trusting a certificate the platform rejected. */
 data class CertificatePrompt(
@@ -28,6 +39,17 @@ data class CertificatePrompt(
     val issuer: String,
     val validUntil: String
 ) {
+    /** True when [host] is the host of one of [urls]; an account pin covers only its own hosts. */
+    fun isForHostOf(urls: List<String?>): Boolean =
+        host.isNotEmpty() && urls.any { it?.toHttpUrlOrNull()?.host.equals(host, ignoreCase = true) }
+
+    /** The account's own hosts win; a files URL the user typed comes next, any other host gets nothing. */
+    fun trustFor(serverUrl: String?, filesUrl: String?, pendingFilesUrl: String?): TrustTarget = when {
+        isForHostOf(listOf(serverUrl, filesUrl)) -> TrustTarget.ACCOUNT
+        isForHostOf(listOf(pendingFilesUrl)) -> TrustTarget.PENDING_FILES_URL
+        else -> TrustTarget.NONE
+    }
+
     companion object {
         fun from(e: UntrustedCertificateException) = CertificatePrompt(
             host = e.host,

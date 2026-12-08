@@ -19,7 +19,8 @@ import javax.inject.Singleton
  * Follows the account list for files, started from Application.onCreate:
  * tells the Files app when the root list changes (R7), because it caches roots and re-queries
  * only on this notification; and deletes cached, pinned and pending files of accounts that are
- * gone, whichever path removed them (account list, account screen, backup restore).
+ * gone, whichever path removed them (account list, account screen, backup restore); and drops
+ * the cached listing, pins and copies of an account whose files URL changed.
  */
 @Singleton
 class FilesAccountWatcher @Inject constructor(
@@ -47,6 +48,21 @@ class FilesAccountWatcher @Inject constructor(
                 .distinctUntilChanged()
                 .collect { ids ->
                     fileRepository.get().deleteFilesExcept(ids).forEach { id -> PinSyncWorker.cancel(context, id) }
+                }
+        }
+        scope.launch {
+            var known: Map<Long, String?>? = null
+            accountRepository.getAllFlow()
+                .map { accounts -> accounts.associate { it.id to it.filesUrl } }
+                .distinctUntilChanged()
+                .collect { urls ->
+                    known?.forEach { (id, old) ->
+                        if (old != null && id in urls && urls[id] != old) {
+                            Timber.d("Files URL of account %d changed, dropping the old server's files", id)
+                            fileRepository.get().forgetServer(id)
+                        }
+                    }
+                    known = urls
                 }
         }
     }

@@ -78,6 +78,9 @@ data class UploadResult(val path: String, val etag: String?, val conflict: Boole
 
 class NameClashException(val name: String) : IOException("\"$name\" already exists")
 
+/** A queued upload still targets the path; moving it now would send the edit to the old place. */
+class UploadPendingException(val name: String) : IOException("\"$name\" has changes that are not uploaded yet")
+
 /** One pin refresh: files fetched, local copies dropped because the server removed them, and unsent edits. */
 data class PinSyncResult(val downloaded: Int, val removed: Int, val dirty: List<FileLocalEntity>)
 
@@ -244,6 +247,9 @@ class FileRepository(
 
     private suspend fun transfer(accountId: Long, from: String, to: String, copy: Boolean): String {
         require(from != "") { "The root cannot be moved" }
+        // Queued uploads carry their path; the destination's local rows are replaced below.
+        val pending = (if (copy) emptyList() else fileDao.getLocalSubtree(accountId, from)) + fileDao.getLocalSubtree(accountId, to)
+        pending.firstOrNull { it.dirty }?.let { throw UploadPendingException(it.path.substringAfterLast('/')) }
         val account = account(accountId)
         val dir = fileDao.getEntry(accountId, from)?.isDir ?: false
         val fromUrl = DavPaths.urlFor(account.filesUrl, from, dir)
@@ -367,7 +373,7 @@ class FileRepository(
         } finally {
             part.delete()
         }
-        return File(recordLocal(accountId, path, etag, target, pinned = pinned).localPath)
+        return File(recordLocal(accountId, path, etag, target, pinned = pinned, download = true).localPath)
     }
 
     /** GET of [range] guarded by [etag]. A 412 (file changed while open) throws PreconditionFailedException. */
@@ -385,7 +391,7 @@ class FileRepository(
                     RangeRead.Full(target)
                 }
             }
-            return if (read is RangeRead.Full) RangeRead.Full(File(recordLocal(accountId, path, etag, read.file).localPath)) else read
+            return if (read is RangeRead.Full) RangeRead.Full(File(recordLocal(accountId, path, etag, read.file, download = true).localPath)) else read
         } finally {
             part.delete()
         }
@@ -443,10 +449,15 @@ class FileRepository(
 
     /**
      * Registers [file] as the local copy of [path]; a previous copy in another file is deleted.
-     * A pinned copy moves out of the cache folder, which the system may clear.
+     * A pinned copy moves out of the cache folder, which the system may clear. A [download] that
+     * finishes after a save loses to the unsent edit: the downloaded file goes, the edit stays.
      */
-    suspend fun recordLocal(accountId: Long, path: String, etag: String?, file: File, dirty: Boolean = false, pinned: Boolean? = null): FileLocalEntity {
+    suspend fun recordLocal(accountId: Long, path: String, etag: String?, file: File, dirty: Boolean = false, pinned: Boolean? = null, download: Boolean = false): FileLocalEntity {
         val old = fileDao.getLocal(accountId, path)
+        if (download && old != null && old.dirty && old.localPath != file.path) {
+            file.delete()
+            return old
+        }
         val keep = pinned ?: old?.pinned ?: isPinned(accountId, path)
         val stored = if (keep && !dirty && file.isIn(dirs.cache)) moveFile(file, newPinFile(accountId)) else file
         if (old != null && old.localPath != stored.path) File(old.localPath).delete()
@@ -485,6 +496,24 @@ class FileRepository(
             count++
         }
         return count
+    }
+
+    /**
+     * After the files URL changed: drops listing, pins, thumbnails and copies of the old server.
+     * Unsent edits stay and upload to the same relative path below the new URL.
+     */
+    suspend fun forgetServer(accountId: Long) {
+        fileDao.deleteEntries(accountId)
+        fileDao.deletePins(accountId)
+        for (local in fileDao.getLocals(accountId)) {
+            if (local.dirty) continue
+            File(local.localPath).delete()
+            fileDao.deleteLocal(local.id)
+        }
+        File(dirs.cache, "$accountId/$THUMBS").deleteRecursively()
+        val prefix = "$accountId/"
+        listOf(refreshFailures, revalidated, ownUploads).forEach { map -> map.keys.removeIf { it.startsWith(prefix) } }
+        noPreview.removeIf { it.startsWith(prefix) }
     }
 
     /**
@@ -664,7 +693,7 @@ class FileRepository(
         return entries.filter { entry ->
             if (entry.isDir) return@filter false
             val mime = entry.mimeType ?: mimeFor(entry.name)
-            if (nextcloud) entry.fileId != null && PREVIEW_TYPES.any { mime.startsWith(it) }
+            if (nextcloud) entry.plainFileId() != null && PREVIEW_TYPES.any { mime.startsWith(it) }
             else mime.startsWith("image/") && localCopy(accountId, entry.path) != null
         }.mapTo(mutableSetOf()) { it.path }
     }
@@ -678,8 +707,8 @@ class FileRepository(
         if ((entry.mimeType ?: mimeFor(entry.name)).startsWith("image/")) localCopy(accountId, path)?.let { return it }
         val account = account(accountId)
         val server = DavPaths.nextcloudServer(account.filesUrl) ?: return null
-        val fileId = entry.fileId ?: return null
-        val version = "${fileId}_${Integer.toHexString((entry.etag ?: "").hashCode())}_"
+        val fileId = entry.plainFileId() ?: return null
+        val version ="${fileId}_${Integer.toHexString((entry.etag ?: "").hashCode())}_"
         val dir = File(dirs.cache, "$accountId/$THUMBS")
         val file = File(dir, "$version$px")
         if (file.exists()) return file
@@ -720,7 +749,10 @@ class FileRepository(
         return Triple(account, server, homePath)
     }
 
-    private fun File.isIn(dir: File) = canonicalPath.startsWith(dir.canonicalPath + File.separator)
+    /** The server's file id, when it is safe as part of a cache file name. */
+    private fun FileEntryEntity.plainFileId() = fileId?.takeIf { PLAIN_ID.matches(it) }
+
+    private fun File.isIn(dir: File) =canonicalPath.startsWith(dir.canonicalPath + File.separator)
 
     private suspend fun forgetSubtree(accountId: Long, path: String, deleteFiles: Boolean) {
         fileDao.deleteEntrySubtree(accountId, path)
@@ -757,6 +789,7 @@ class FileRepository(
         const val DEFAULT_CACHE_LIMIT = 500L * 1024 * 1024
         private const val MAX_NAME_ATTEMPTS = 50
         private const val THUMBS = "thumbs"
+        private val PLAIN_ID = Regex("[0-9A-Za-z]{1,64}")
         /** Types the Nextcloud preview endpoint may render; it answers 404 where no provider is enabled. */
         private val PREVIEW_TYPES = listOf("image/", "video/", "text/", "application/pdf")
 

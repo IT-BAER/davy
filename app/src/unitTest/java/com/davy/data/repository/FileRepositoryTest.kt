@@ -254,7 +254,7 @@ class FileRepositoryTest {
     fun `rename moves local copies and pins with the folder`() = runTest {
         val repo = repo()
         dao.upsertEntries(listOf(FileEntryEntity(accountId = 1, path = "docs", parentPath = "", name = "docs", isDir = true)))
-        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/a.txt", etag = "\"a\"", localPath = "x", size = 1, dirty = true))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/a.txt", etag = "\"a\"", localPath = "x", size = 1))
         dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs2/keep.txt", localPath = "y", size = 1))
         dao.upsertPin(FilePinEntity(accountId = 1, path = "docs", isDir = true))
         server.enqueue(MockResponse().setResponseCode(201))
@@ -267,10 +267,28 @@ class FileRepositoryTest {
         assertThat(move.path).isEqualTo("/dav/docs/")
         assertThat(move.getHeader("Destination")).isEqualTo(server.url("/dav/papers/").toString())
         assertThat(move.getHeader("Overwrite")).isEqualTo("F")
-        assertThat(dao.getLocal(1, "papers/a.txt")!!.dirty).isTrue()
+        assertThat(dao.getLocal(1, "papers/a.txt")!!.etag).isEqualTo("\"a\"")
         assertThat(dao.getLocal(1, "docs2/keep.txt")).isNotNull()
         assertThat(dao.getPins(1).map { it.path }).containsExactly("papers")
         assertThat(dao.getEntry(1, "docs")).isNull()
+    }
+
+    @Test
+    fun `rename and move wait for unsent edits below the source or at the destination`() = runTest {
+        val repo = repo()
+        val edit = File(tmp, "edit").apply { writeText("e") }
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "docs/sub/a.txt", etag = "\"a\"", localPath = edit.path, size = 1, dirty = true))
+        dao.upsertLocal(FileLocalEntity(accountId = 1, path = "new.txt", localPath = edit.path + "2", size = 1, dirty = true))
+        route(emptyMap())
+
+        assertThrows<UploadPendingException> { repo.rename(1, "docs", "papers") }
+        assertThrows<UploadPendingException> { repo.move(1, "docs/sub/a.txt", "") }
+        assertThrows<UploadPendingException> { repo.copy(1, "other/new.txt", "") }
+
+        assertThat(server.requestCount).isEqualTo(0)
+        assertThat(dao.getLocal(1, "docs/sub/a.txt")!!.dirty).isTrue()
+        assertThat(dao.getLocal(1, "new.txt")!!.dirty).isTrue()
+        assertThat(edit.exists()).isTrue()
     }
 
     @Test
@@ -336,6 +354,29 @@ class FileRepositoryTest {
         // Within 60 s no second PROPFIND.
         assertThat(repo.revalidate(1, "a.txt")!!.etag).isEqualTo("\"e1\"")
         assertThat(server.requestCount).isEqualTo(2)
+    }
+
+    @Test
+    fun `a download that finishes after a save keeps the unsent edit`() = runTest {
+        val repo = repo()
+        val edit = File(tmp, "uploads/1/edit").apply { parentFile!!.mkdirs(); writeText("mine") }
+        repo.recordPendingUpload(1, "a.txt", "\"e1\"", edit)
+        route(mapOf(
+            "PROPFIND /dav/a.txt" to multistatus(file("/dav/a.txt", "\"e1\"")),
+            "GET /dav/a.txt" to MockResponse().setBody("server")
+        ))
+
+        val copy = repo.download(1, "a.txt")
+        val range = repo.readRange(1, "a.txt", 0L..3L, "\"e1\"")
+
+        val local = dao.getLocal(1, "a.txt")!!
+        assertThat(local.dirty).isTrue()
+        assertThat(local.localPath).isEqualTo(edit.path)
+        assertThat(edit.readText()).isEqualTo("mine")
+        assertThat(copy).isEqualTo(edit)
+        assertThat((range as RangeRead.Full).file).isEqualTo(edit)
+        // The downloaded bytes left no orphan behind.
+        assertThat(File(tmp, "cache/1").listFiles().orEmpty().toList()).isEmpty()
     }
 
     private fun route(routes: Map<String, MockResponse>) {
@@ -441,6 +482,40 @@ class FileRepositoryTest {
         assertThat(repo.clearCache(1)).isEqualTo(1)
 
         assertThat(listOf(plain, dirty, pinned, other).map { it.exists() }).containsExactly(false, true, true, true).inOrder()
+    }
+
+    @Test
+    fun `a new files url drops the listing, pins and copies of the old one and keeps unsent edits`() = runTest {
+        val repo = repo()
+        suspend fun local(account: Long, path: String, pinned: Boolean = false, dirty: Boolean = false) =
+            File(tmp, "l-$account-$path").apply { writeText("x") }.also {
+                dao.upsertLocal(FileLocalEntity(accountId = account, path = path, localPath = it.path, size = 1, pinned = pinned, dirty = dirty))
+            }
+        val plain = local(1, "plain")
+        val pinned = local(1, "pinned", pinned = true)
+        val dirty = local(1, "dirty", dirty = true)
+        val other = local(2, "plain")
+        dao.upsertEntries(listOf(
+            FileEntryEntity(accountId = 1, path = "", parentPath = "", name = "", isDir = true),
+            FileEntryEntity(accountId = 1, path = "docs", parentPath = "", name = "docs", isDir = true),
+            FileEntryEntity(accountId = 2, path = "docs", parentPath = "", name = "docs", isDir = true)
+        ))
+        dao.upsertPin(FilePinEntity(accountId = 1, path = "pinned", isDir = false))
+        dao.upsertPin(FilePinEntity(accountId = 2, path = "docs", isDir = true))
+        val thumbs = File(tmp, "cache/1/thumbs/18_x_256").apply { parentFile!!.mkdirs(); writeText("t") }
+
+        repo.forgetServer(1)
+
+        assertThat(listOf(plain, pinned, dirty, other).map { it.exists() }).containsExactly(false, false, true, true).inOrder()
+        assertThat(dao.getLocal(1, "dirty")!!.dirty).isTrue()
+        assertThat(dao.getLocal(1, "plain")).isNull()
+        assertThat(dao.getLocal(1, "pinned")).isNull()
+        assertThat(dao.getEntry(1, "")).isNull()
+        assertThat(dao.getEntry(1, "docs")).isNull()
+        assertThat(dao.getEntry(2, "docs")).isNotNull()
+        assertThat(dao.getPins(1)).isEmpty()
+        assertThat(dao.getPins(2)).hasSize(1)
+        assertThat(thumbs.exists()).isFalse()
     }
 
     @Test
@@ -582,6 +657,24 @@ class FileRepositoryTest {
     }
 
     @Test
+    fun `a file id that is no plain token gets no thumbnail and writes nothing`() = runTest {
+        val repo = repo(ncFiles)
+        val entries = listOf("../../../pwn", "a/b", "..").mapIndexed { i, id ->
+            FileEntryEntity(accountId = 1, path = "f$i.jpg", parentPath = "", name = "f$i.jpg", isDir = false, mimeType = "image/jpeg", etag = "\"$i\"", fileId = id)
+        }
+        dao.upsertEntries(entries)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse().setResponseCode(200).setBody("JPEG")
+        }
+
+        entries.forEach { assertThat(repo.thumbnail(1, it.path, 256)).isNull() }
+
+        assertThat(repo.thumbnailPaths(1, entries)).isEmpty()
+        assertThat(server.requestCount).isEqualTo(0)
+        assertThat(tmp.walkTopDown().filter { it.isFile }.toList()).isEmpty()
+    }
+
+    @Test
     fun `other servers only get thumbnails of local image copies, without a request`() = runTest {
         val repo = repo()
         val photo = File(tmp, "photo").apply { writeText("img") }
@@ -654,6 +747,9 @@ private class FakeFileDao : FileDao {
         entries.replaceAll { if (it.accountId == accountId && it.path == path) it.copy(childrenFetchedAt = fetchedAt) else it }
     }
     override suspend fun deleteEntrySubtree(accountId: Long, path: String) { entries.removeAll { it.accountId == accountId && under(it.path, path) } }
+    override suspend fun deleteEntries(accountId: Long) { entries.removeAll { it.accountId == accountId } }
+    override suspend fun getLocals(accountId: Long) = locals.filter { it.accountId == accountId }
+    override suspend fun deletePins(accountId: Long) { pins.removeAll { it.accountId == accountId } }
 
     override suspend fun getLocal(accountId: Long, path: String) = locals.firstOrNull { it.accountId == accountId && it.path == path }
     override suspend fun upsertLocal(local: FileLocalEntity) = upsert(locals, local, { it.id }, { it.accountId to it.path }, { e, id -> e.copy(id = id) })

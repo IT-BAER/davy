@@ -36,6 +36,9 @@ interface FileDao {
     @Query("DELETE FROM file_entries WHERE account_id = :accountId AND (path = :path OR substr(path, 1, length(:path) + 1) = :path || '/')")
     suspend fun deleteEntrySubtree(accountId: Long, path: String)
 
+    @Query("DELETE FROM file_entries WHERE account_id = :accountId")
+    suspend fun deleteEntries(accountId: Long)
+
     /** Replaces the cached children of [parentPath] with [children] and marks the folder as listed. */
     @Transaction
     suspend fun replaceChildren(accountId: Long, parent: FileEntryEntity, children: List<FileEntryEntity>, fetchedAt: Long) {
@@ -64,6 +67,9 @@ interface FileDao {
 
     @Query("SELECT * FROM file_local WHERE account_id = :accountId AND (path = :path OR substr(path, 1, length(:path) + 1) = :path || '/')")
     suspend fun getLocalSubtree(accountId: Long, path: String): List<FileLocalEntity>
+
+    @Query("SELECT * FROM file_local WHERE account_id = :accountId")
+    suspend fun getLocals(accountId: Long): List<FileLocalEntity>
 
     @Query("SELECT * FROM file_local WHERE pinned = 0 ORDER BY last_access ASC")
     suspend fun getUnpinnedByAge(): List<FileLocalEntity>
@@ -103,6 +109,9 @@ interface FileDao {
 
     @Query("DELETE FROM file_pins WHERE account_id = :accountId AND path = :path")
     suspend fun deletePin(accountId: Long, path: String)
+
+    @Query("DELETE FROM file_pins WHERE account_id = :accountId")
+    suspend fun deletePins(accountId: Long)
 
     @Query("DELETE FROM file_pins WHERE account_id = :accountId AND (path = :path OR substr(path, 1, length(:path) + 1) = :path || '/')")
     suspend fun deletePinSubtree(accountId: Long, path: String)

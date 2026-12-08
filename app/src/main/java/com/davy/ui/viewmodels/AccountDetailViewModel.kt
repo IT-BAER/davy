@@ -61,6 +61,8 @@ private const val DEMO_SERVER_URL = "https://demo.local"
 sealed interface CertificateCheckResult {
     data object Trusted : CertificateCheckResult
     data class Failed(val reason: String) : CertificateCheckResult
+    /** A certificate of a host that is neither the server nor the files host was not trusted. */
+    data class OtherHost(val host: String) : CertificateCheckResult
 }
 
 /** State of the Files switch in account settings. [NeedsUrl.reason] is null before the first try. */
@@ -99,6 +101,7 @@ class AccountDetailViewModel @Inject constructor(
     private val nextcloudLoginFlow: NextcloudLoginFlowV2,
     private val httpClient: okhttp3.OkHttpClient,
     private val filesDiscovery: FilesDiscovery,
+    private val certificatePins: com.davy.data.remote.tls.CertificatePins,
     @Suppress("UNUSED_PARAMETER") savedStateHandle: SavedStateHandle
 ) : ViewModel() {
 
@@ -134,6 +137,20 @@ class AccountDetailViewModel @Inject constructor(
         val prompt = _certificatePrompt.value ?: return
         val account = _account.value ?: return
         _certificatePrompt.value = null
+        val pending = pendingFilesInput
+        when (prompt.trustFor(account.serverUrl, account.filesUrl, pending?.second)) {
+            com.davy.ui.components.TrustTarget.NONE -> {
+                _certificateCheck.value = CertificateCheckResult.OtherHost(prompt.host)
+                return
+            }
+            com.davy.ui.components.TrustTarget.PENDING_FILES_URL -> {
+                // Stored with the URL by saveFilesUrl, only once the validation passed.
+                certificatePins.accept(prompt.host, prompt.fingerprint)
+                saveFilesUrl(pending!!.first)
+                return
+            }
+            com.davy.ui.components.TrustTarget.ACCOUNT -> Unit
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val updated = account.copy(certificateFingerprint = prompt.fingerprint)
             accountRepository.update(updated)
@@ -142,8 +159,12 @@ class AccountDetailViewModel @Inject constructor(
         }
     }
 
+    /** Input and URL of the files URL being validated, while its certificate prompt is open. */
+    private var pendingFilesInput: Pair<String, String>? = null
+
     fun rejectServerCertificate() {
         _certificatePrompt.value = null
+        pendingFilesInput = null
     }
 
     fun removeCertificatePin() {
@@ -204,18 +225,28 @@ class AccountDetailViewModel @Inject constructor(
             _filesSetup.value = FilesSetupState.NeedsUrl(FilesUrlException.Reason.NOT_FOUND)
             return
         }
+        pendingFilesInput = input to url.toString()
         viewModelScope.launch(Dispatchers.IO) {
             _filesSetup.value = FilesSetupState.Checking
             try {
                 val password = credentialStore.getPassword(account.id)
                     ?: throw FilesUrlException(FilesUrlException.Reason.UNAUTHORIZED)
                 val filesUrl = filesDiscovery.validate(url, DavAuth(account.username, password))
-                saveAccount(account.copy(filesEnabled = true, filesUrl = filesUrl.toString()))
+                pendingFilesInput = null
+                val current = _account.value ?: account
+                // The account holds one fingerprint: an existing server pin stays, and a new
+                // files host is then trusted only until the app restarts.
+                val pin = current.certificateFingerprint ?: certificatePins.consumeAccepted(filesUrl.toString())
+                saveAccount(current.copy(filesEnabled = true, filesUrl = filesUrl.toString(), certificateFingerprint = pin))
                 _filesSetup.value = FilesSetupState.Idle
             } catch (e: FilesUrlException) {
+                pendingFilesInput = null
                 _filesSetup.value = FilesSetupState.NeedsUrl(e.reason)
             } catch (e: Exception) {
-                showUntrustedOr(e) { _filesSetup.value = FilesSetupState.NeedsUrl(FilesUrlException.Reason.CONNECTION) }
+                showUntrustedOr(e) {
+                    pendingFilesInput = null
+                    _filesSetup.value = FilesSetupState.NeedsUrl(FilesUrlException.Reason.CONNECTION)
+                }
             }
         }
     }

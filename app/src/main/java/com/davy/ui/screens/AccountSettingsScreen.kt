@@ -1668,6 +1668,7 @@ private fun ServerCertificateSection(
             text = when (result) {
                 com.davy.ui.viewmodels.CertificateCheckResult.Trusted -> stringResource(id = com.davy.R.string.certificate_check_ok)
                 is com.davy.ui.viewmodels.CertificateCheckResult.Failed -> stringResource(id = com.davy.R.string.certificate_check_failed, result.reason)
+                is com.davy.ui.viewmodels.CertificateCheckResult.OtherHost -> stringResource(id = com.davy.R.string.certificate_other_host, result.host)
             },
             style = MaterialTheme.typography.bodySmall
         )

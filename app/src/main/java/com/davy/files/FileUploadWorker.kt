@@ -10,10 +10,12 @@ import androidx.hilt.work.HiltWorker
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -24,6 +26,8 @@ import com.davy.data.repository.FileRepository
 import com.davy.ui.util.NotificationHelper
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
 import java.io.FileNotFoundException
@@ -73,11 +77,11 @@ class FileUploadWorker @AssistedInject constructor(
                     applicationContext.getString(R.string.file_upload_failed_title),
                     applicationContext.getString(R.string.file_upload_failed_text, name, "HTTP ${e.code}")
                 )
-                Result.failure()
+                Result.failure(workDataOf(KEY_REFUSED to true))
             }
         } catch (e: FileNotFoundException) {
-            // The account is gone; its files are gone with it.
-            file.delete()
+            // Files are off or the account lacks a URL or password: the edit stays dirty and
+            // PinSyncWorker re-sends it. Files of a removed account go with FilesAccountWatcher.
             Result.failure()
         } catch (e: IOException) {
             Timber.w(e, "Upload of %s failed, retrying", path)
@@ -123,8 +127,28 @@ class FileUploadWorker @AssistedInject constructor(
         private const val KEY_PATH = "path"
         private const val KEY_FILE = "file"
         private const val KEY_ETAG = "etag"
+        private const val KEY_REFUSED = "refused"
         private const val CHANNEL_ID = "file_transfers"
         const val TAG = "file_upload"
+
+        private fun uniqueName(accountId: Long, path: String) = "file-upload:$accountId/$path"
+
+        /** True for the output of an upload the server refused permanently (4xx). */
+        fun isRefusal(output: Data) = output.getBoolean(KEY_REFUSED, false)
+
+        /**
+         * True when the last upload of [path] was refused by the server and no newer one waits.
+         * Once WorkManager prunes the finished work (older than a day), the edit is sent once more.
+         */
+        suspend fun lastUploadRefused(context: Context, accountId: Long, path: String): Boolean =
+            refusedIn(withContext(Dispatchers.IO) {
+                WorkManager.getInstance(context).getWorkInfosForUniqueWork(uniqueName(accountId, path)).get()
+            })
+
+        /** Work appended behind a refused upload fails unrun and unflagged; its newer edit still goes out. */
+        fun refusedIn(infos: List<WorkInfo>): Boolean =
+            infos.any { isRefusal(it.outputData) } &&
+                infos.all { it.state == WorkInfo.State.CANCELLED || (it.state == WorkInfo.State.FAILED && isRefusal(it.outputData)) }
 
         /** [retry]: a re-send of an older edit, which must not replace an upload already waiting. */
         fun enqueue(context: Context, accountId: Long, path: String, file: File, baseEtag: String?, retry: Boolean = false) {
@@ -136,7 +160,7 @@ class FileUploadWorker @AssistedInject constructor(
                 .build()
             WorkManager.getInstance(context)
                 .enqueueUniqueWork(
-                    "file-upload:$accountId/$path",
+                    uniqueName(accountId, path),
                     if (retry) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE,
                     request
                 )
