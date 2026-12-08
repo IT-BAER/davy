@@ -2,7 +2,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.ksp)
     alias(libs.plugins.hilt)
@@ -102,13 +101,7 @@ android {
         abortOnError = true
         checkDependencies = true
         warningsAsErrors = false
-        textReport = true
-        htmlReport = true
-        xmlReport = true
-        // Persist reports to stable locations under build/reports/lint
-        textOutput = file("$buildDir/reports/lint/lint-results.txt")
-        htmlOutput = file("$buildDir/reports/lint/lint.html")
-        xmlOutput = file("$buildDir/reports/lint/lint-results.xml")
+        // Reports: build/reports/lint-results-release.{txt,html,xml}
         // Workaround Windows file-lock flakiness: don't run lintVital in assembleRelease
         // Lint still enforced via explicit :app:lintRelease in CI
         checkReleaseBuilds = false
@@ -123,18 +116,10 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-        freeCompilerArgs += listOf(
-            "-opt-in=kotlin.RequiresOptIn",
-            "-opt-in=kotlinx.coroutines.ExperimentalCoroutinesApi",
-            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api"
-        )
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
 
     packaging {
@@ -165,12 +150,26 @@ android {
     // Redirect unit test sources to a filtered folder to avoid compiling Android-dependent/outdated tests
     sourceSets {
         getByName("test") {
-            java.setSrcDirs(listOf("src/unitTest/java"))
+            java.directories.clear()
+            java.directories.add("src/unitTest/java")
+            kotlin.directories.clear()
+            kotlin.directories.add("src/unitTest/java")
         }
         // Room MigrationTestHelper reads the exported schemas as assets
         getByName("androidTest") {
-            assets.srcDir("$projectDir/schemas")
+            assets.directories.add("schemas")
         }
+    }
+}
+
+// Kotlin is built into AGP 9; jvmTarget follows compileOptions.targetCompatibility.
+kotlin {
+    compilerOptions {
+        optIn.addAll(
+            "kotlin.RequiresOptIn",
+            "kotlinx.coroutines.ExperimentalCoroutinesApi",
+            "androidx.compose.material3.ExperimentalMaterial3Api",
+        )
     }
 }
 
@@ -236,6 +235,7 @@ dependencies {
     // Testing - Unit
     testImplementation(libs.bundles.testing.unit)
     testRuntimeOnly(libs.junit.vintage.engine)
+    testRuntimeOnly(libs.junit.platform.launcher)
     testImplementation(libs.room.testing)
     testImplementation(libs.orgjson)
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

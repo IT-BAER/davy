@@ -144,9 +144,9 @@ DAVy follows Android best practices with clean architecture:
 
 - Compile SDK: 36
 
-- Kotlin 1.9.24
+- Kotlin 2.4.21
 
-- Android Gradle Plugin 8.13.0
+- Android Gradle Plugin 9.5.3 (Gradle 9.9.3)
 
 **UI Framework**
 
