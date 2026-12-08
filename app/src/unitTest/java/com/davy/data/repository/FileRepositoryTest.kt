@@ -219,9 +219,9 @@ class FileRepositoryTest {
     fun `RV-C3 a closed save the process never recorded is recovered at the next start`() = runTest {
         val first = repo()
         // Never closed: the writer may not be done, so it is not a save.
-        first.newSaveFile(1).writeText("half")
-        val closed = first.newSaveFile(1).apply { writeText("edit") }
-        first.armSave(closed, "docs/a.txt", "\"e0\"")
+        first.newSaveFile(1, "docs/h.txt", null).writeText("half")
+        val closed = first.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("edit") }
+        first.armSave(closed)
         // Still this process's: not an orphan.
         assertThat(first.recoverSaves(setOf(1))).isEmpty()
 
@@ -236,31 +236,83 @@ class FileRepositoryTest {
 
         // Recorded, but the process died before the upload was queued: handed back for the queue.
         val third = repo()
-        val saved = third.newSaveFile(1).apply { writeText("x") }
-        third.armSave(saved, "b.txt", null)
+        val saved = third.newSaveFile(1, "b.txt", null).apply { writeText("x") }
+        third.armSave(saved)
         third.recordPendingUpload(1, "b.txt", null, saved)
         assertThat(repo().recoverSaves(setOf(1)).map { it.path }).containsExactly("b.txt")
 
         val fourth = repo()
-        val queued = fourth.newSaveFile(1).apply { writeText("y") }
-        fourth.armSave(queued, "c.txt", null)
+        val queued = fourth.newSaveFile(1, "c.txt", null).apply { writeText("y") }
+        fourth.armSave(queued)
         fourth.recordPendingUpload(1, "c.txt", null, queued)
         fourth.saveQueued(queued)
         assertThat(repo().recoverSaves(setOf(1))).isEmpty()
     }
 
     @Test
+    fun `RV2-C3 a save the writer never closed comes back as a conflict copy, never over the file`() = runTest {
+        val dead = repo()
+        val quiet = clock.millis() - 11 * 60_000
+        dead.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("unfinished"); setLastModified(quiet) }
+        // Written moments ago: the writer may still be at it, so it waits for a later start.
+        dead.newSaveFile(1, "docs/b.txt", null).apply { writeText("busy"); setLastModified(clock.millis()) }
+        // Opened, nothing written: nothing to keep.
+        val empty = dead.newSaveFile(1, "docs/c.txt", null).apply { createNewFile(); setLastModified(quiet) }
+        // Opened moments ago, nothing written yet: the writer may still fill it.
+        val opened = dead.newSaveFile(1, "docs/d.txt", null).apply { createNewFile(); setLastModified(clock.millis()) }
+
+        val recovered = repo().recoverSaves(setOf(1))
+
+        assertThat(recovered.map { it.path to it.baseEtag }).containsExactly("docs/a (conflict 2026-12-07 2305).txt" to null)
+        assertThat(dao.getLocal(1, "docs/a.txt")).isNull()
+        val copy = dao.getLocal(1, "docs/a (conflict 2026-12-07 2305).txt")!!
+        assertThat(copy.dirty).isTrue()
+        assertThat(File(copy.localPath).readText()).isEqualTo("unfinished")
+        assertThat(empty.exists()).isFalse()
+        assertThat(opened.exists()).isTrue()
+        assertThat(dao.getLocal(1, "docs/b.txt")).isNull()
+    }
+
+    @Test
+    fun `RV2-C3 a recorded save comes back where its row is, never as a second row on the same file`() = runTest {
+        val dead = repo()
+        val quiet = clock.millis() - 11 * 60_000
+        // Recorded, but its open note was never armed.
+        val unarmed = dead.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("edit"); setLastModified(quiet) }
+        dead.recordPendingUpload(1, "docs/a.txt", "\"e0\"", unarmed)
+        // Truncated to nothing is an edit too.
+        val emptied = dead.newSaveFile(1, "e.txt", "\"e1\"").apply { createNewFile(); setLastModified(quiet) }
+        dead.recordPendingUpload(1, "e.txt", "\"e1\"", emptied)
+        // Recorded, then moved before its note went.
+        val moved = dead.newSaveFile(1, "b.txt", null).apply { writeText("m") }
+        dead.armSave(moved)
+        dead.recordPendingUpload(1, "b.txt", null, moved)
+        dao.moveLocalSubtree(1, "b.txt", "c.txt")
+        // Queued with its open note never armed: nothing left to recover.
+        val queued = dead.newSaveFile(1, "q.txt", null).apply { writeText("q"); setLastModified(quiet) }
+        dead.recordPendingUpload(1, "q.txt", null, queued)
+        dead.saveQueued(queued)
+
+        val recovered = repo().recoverSaves(setOf(1))
+
+        assertThat(recovered.map { it.path to it.baseEtag }).containsExactly("docs/a.txt" to "\"e0\"", "e.txt" to "\"e1\"", "c.txt" to null)
+        assertThat(dao.getLocals(1).map { it.path }).containsExactly("docs/a.txt", "e.txt", "c.txt", "q.txt")
+        assertThat(emptied.exists()).isTrue()
+        assertThat(repo().recoverSaves(setOf(1))).isEmpty()
+    }
+
+    @Test
     fun `RV-C3 recovery never replaces a newer save that lands while it runs`() = runTest {
         val dead = repo()
-        val orphan = dead.newSaveFile(1).apply { writeText("old"); setLastModified(1_000_000) }
-        dead.armSave(orphan, "a.txt", null)
+        val orphan = dead.newSaveFile(1, "a.txt", null).apply { writeText("old"); setLastModified(1_000_000) }
+        dead.armSave(orphan)
         val live = repo()
-        val fresh = live.newSaveFile(1).apply { writeText("new"); setLastModified(2_000_000) }
+        val fresh = live.newSaveFile(1, "a.txt", null).apply { writeText("new"); setLastModified(2_000_000) }
         val scope = this
         var save: kotlinx.coroutines.Deferred<*>? = null
         dao.afterGetLocal = {
             dao.afterGetLocal = null
-            save = scope.async { live.armSave(fresh, "a.txt", null); live.recordPendingUpload(1, "a.txt", null, fresh) }
+            save = scope.async { live.armSave(fresh); live.recordPendingUpload(1, "a.txt", null, fresh) }
             kotlinx.coroutines.yield()
         }
 

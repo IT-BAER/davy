@@ -564,45 +564,63 @@ class FileRepository(
     fun newUploadFile(accountId: Long): File =
         File(dirs.uploads, "$accountId/${UUID.randomUUID()}").also { it.parentFile?.mkdirs() }
 
-    /** An upload file for a save; [recoverSaves] leaves it alone while this process owns it. */
-    fun newSaveFile(accountId: Long): File = newUploadFile(accountId).also { openSaves += it.path }
+    /**
+     * An upload file for a save of [path] opened at [baseEtag]. An open note beside it names the save, so
+     * [recoverSaves] keeps the content if the process dies before the writer closes it. Left alone while
+     * this process owns it.
+     */
+    fun newSaveFile(accountId: Long, path: String, baseEtag: String?): File {
+        val file = newUploadFile(accountId)
+        openSaves += file.path
+        try {
+            writeNote(note(file, OPEN_NOTE), path, baseEtag)
+        } catch (e: IOException) {
+            // Refused before the writer starts: a save recovery could not find would be lost with the process.
+            openSaves -= file.path
+            throw e
+        }
+        return file
+    }
 
     /**
-     * The writer closed [file] without error: from now on it is a complete save of [path] from [baseEtag].
-     * A note beside it lets [recoverSaves] finish the save if the process dies before [saveQueued].
+     * The writer closed [file] without error: from now on it is a complete save. The armed note lets
+     * [recoverSaves] finish the save if the process dies before [saveQueued].
      */
-    fun armSave(file: File, path: String, baseEtag: String?) {
-        val part = File(saveNote(file).path + ".part")
-        // Line 1 the ETag (never holds a line break), the rest the path.
-        part.writeText("${baseEtag.orEmpty()}\n$path")
-        if (!part.renameTo(saveNote(file))) part.delete()
+    fun armSave(file: File) {
+        // Should the rename fail, recovery finds a recorded save by its row; an unrecorded one becomes a conflict copy.
+        note(file, OPEN_NOTE).renameTo(note(file, SAVE_NOTE))
     }
 
     /** The save is recorded and its upload queued: nothing left to recover. */
     fun saveQueued(file: File) {
-        saveNote(file).delete()
+        note(file, OPEN_NOTE).delete()
+        note(file, SAVE_NOTE).delete()
         openSaves -= file.path
     }
 
-    /** A save whose write failed: the file and its note go. */
+    /** A save whose write failed: the file and its notes go. */
     fun discardSave(file: File) {
         file.delete()
-        saveNote(file).delete()
+        note(file, OPEN_NOTE).delete()
+        note(file, SAVE_NOTE).delete()
         openSaves -= file.path
     }
 
     class RecoveredSave(val accountId: Long, val path: String, val file: File, val baseEtag: String?)
 
     /**
-     * Finishes saves of [accountIds] that a dead process closed but never queued: each is recorded (a newer
-     * unsent edit of the same path wins) and returned for the caller to enqueue. Saves never closed stay out.
+     * Saves of [accountIds] a dead process left behind, recorded and returned for the caller to enqueue.
+     * A closed save is finished at its path (a newer unsent edit of the path wins). A save never closed may
+     * be incomplete: once untouched for [UNFINISHED_QUIET_MS] it becomes a new conflict copy next to the
+     * file, so neither the server file nor the content is lost; an empty one is dropped.
      */
     suspend fun recoverSaves(accountIds: Set<Long>): List<RecoveredSave> {
         val recovered = mutableListOf<RecoveredSave>()
         for (accountId in accountIds) {
-            val notes = File(dirs.uploads, "$accountId").listFiles { f -> f.name.endsWith(SAVE_NOTE) || f.name.endsWith("$SAVE_NOTE.part") } ?: continue
+            val notes = File(dirs.uploads, "$accountId").listFiles { f -> f.name.endsWith(SAVE_NOTE) || f.name.endsWith(OPEN_NOTE) || f.name.endsWith("$SAVE_NOTE.part") || f.name.endsWith("$OPEN_NOTE.part") } ?: continue
             for (note in notes) {
-                val file = File(note.path.removeSuffix(".part").removeSuffix(SAVE_NOTE))
+                val armed = note.name.endsWith(SAVE_NOTE)
+                val file = File(note.path.removeSuffix(".part").removeSuffix(SAVE_NOTE).removeSuffix(OPEN_NOTE))
                 if (file.path in openSaves) continue
                 val text = if (note.name.endsWith(".part")) null else runCatching { note.readText() }.getOrNull()
                 val path = text?.substringAfter('\n', "")
@@ -610,18 +628,50 @@ class FileRepository(
                     note.delete()
                     continue
                 }
-                val baseEtag = text.substringBefore('\n').ifEmpty { null }
-                val local = recordSave(accountId, path, baseEtag, file) { old ->
-                    old == null || old.localPath == file.path || !old.dirty || File(old.localPath).lastModified() < file.lastModified()
+                // A row on the file means the writer closed it: finish it there, never as a second row on one file.
+                val recorded = localLock.withLock { fileDao.getLocals(accountId).firstOrNull { it.localPath == file.path } }
+                if (recorded != null) {
+                    recovered += RecoveredSave(accountId, recorded.path, file, recorded.etag)
+                    note.delete()
+                    continue
                 }
-                if (local == null) file.delete() else recovered += RecoveredSave(accountId, path, file, baseEtag)
+                // The writer may still hold the file through a descriptor that outlived the old process.
+                if (!armed && clock.millis() - file.lastModified() < UNFINISHED_QUIET_MS) continue
+                // Opened, never written, never closed: nothing to keep.
+                if (!armed && file.length() == 0L) {
+                    file.delete()
+                    note.delete()
+                    continue
+                }
+                val baseEtag = if (armed) text.substringBefore('\n').ifEmpty { null } else null
+                val target = if (armed) path else join(DavPaths.parentPath(path), DavPaths.conflictName(path.substringAfterLast('/'), LocalDateTime.now(clock)))
+                val local = recordSave(accountId, target, baseEtag, file) { old ->
+                    if (!armed) old == null
+                    else old == null || old.localPath == file.path || !old.dirty || File(old.localPath).lastModified() < file.lastModified()
+                }
+                if (local == null) {
+                    if (armed) file.delete() else continue
+                } else {
+                    recovered += RecoveredSave(accountId, target, file, baseEtag)
+                }
                 note.delete()
             }
         }
         return recovered
     }
 
-    private fun saveNote(file: File) = File(file.path + SAVE_NOTE)
+    // Line 1 the ETag (never holds a line break), the rest the path; written whole or not at all.
+    private fun writeNote(note: File, path: String, baseEtag: String?) {
+        val part = File(note.path + ".part")
+        try {
+            part.writeText("${baseEtag.orEmpty()}\n$path")
+            if (!part.renameTo(note)) throw IOException("Cannot store ${note.name}")
+        } finally {
+            part.delete()
+        }
+    }
+
+    private fun note(file: File, suffix: String) = File(file.path + suffix)
 
     /**
      * Registers [file] as the local copy of [path]; a previous copy in another file is deleted.
@@ -1015,6 +1065,8 @@ class FileRepository(
         private const val OWN_UPLOADS = "own-uploads"
         private const val MAX_OWN_ETAGS = 16
         private const val SAVE_NOTE = ".save"
+        private const val OPEN_NOTE = ".open"
+        private const val UNFINISHED_QUIET_MS = 10 * 60_000L
         private val PLAIN_ID = Regex("[0-9A-Za-z]{1,64}")
         /** Types the Nextcloud preview endpoint may render; it answers 404 where no provider is enabled. */
         private val PREVIEW_TYPES = listOf("image/", "video/", "text/", "application/pdf")

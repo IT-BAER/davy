@@ -292,7 +292,7 @@ class DavyDocumentsProvider : DocumentsProvider() {
     private fun openForWrite(accountId: Long, path: String, mode: String): ParcelFileDescriptor {
         val entry = runBlocking { repository.entryForWrite(accountId, path) }
         val baseEtag = entry?.etag
-        val temp = repository.newSaveFile(accountId)
+        val temp = io { repository.newSaveFile(accountId, path, baseEtag) }
         val keepContent = ('r' in mode || 'a' in mode) && 't' !in mode
         val context = ctx.applicationContext
         val pfdMode = ParcelFileDescriptor.parseMode(mode) or ParcelFileDescriptor.MODE_CREATE
@@ -310,7 +310,7 @@ class DavyDocumentsProvider : DocumentsProvider() {
                     return@open
                 }
                 // Closed cleanly: a complete save, recovered at the next start if this process dies before it is queued.
-                repository.armSave(temp, path, baseEtag)
+                repository.armSave(temp)
                 scope.launch {
                     repository.recordPendingUpload(accountId, path, baseEtag, temp)
                     FileUploadWorker.enqueue(context, accountId, path, temp, baseEtag)
