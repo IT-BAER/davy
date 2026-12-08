@@ -208,9 +208,10 @@ class SyncWorker @AssistedInject constructor(
             Timber.e("Account not found: $accountId")
             return
         }
-        // Files-only accounts have no CalDAV/CardDAV; discovery would only probe and fail.
+        // Files-only accounts have no CalDAV/CardDAV; discovery would only probe and fail. WebCal needs no DAV server.
         if (!account.hasSyncEnabled()) {
-            Timber.d("Account $accountId has no calendar, contacts or tasks: skipping DAV sync")
+            Timber.d("Account $accountId has no calendar, contacts or tasks: WebCal only")
+            if (syncType == SYNC_TYPE_CALENDAR || syncType == SYNC_TYPE_ALL) syncWebCal(account)
             return
         }
 
@@ -234,6 +235,32 @@ class SyncWorker @AssistedInject constructor(
         }
     }
     
+    private suspend fun syncWebCal(account: com.davy.domain.model.Account) {
+        try {
+            val webCalResults = webCalSyncService.syncAccountSubscriptions(account.id, force = true)
+            Timber.d("WebCal sync processed ${webCalResults.size} subscriptions for ${account.accountName}")
+            webCalResults.forEach { (subscriptionId, result) ->
+                when (result) {
+                    is com.davy.sync.webcal.WebCalSyncResult.Success -> Timber.d("WebCal subscription $subscriptionId synced (${result.eventsUpdated} events)")
+                    is com.davy.sync.webcal.WebCalSyncResult.Error -> Timber.e("WebCal subscription $subscriptionId failed: ${result.errorMessage}")
+                    is com.davy.sync.webcal.WebCalSyncResult.NotModified -> Timber.d("WebCal subscription $subscriptionId not modified")
+                }
+            }
+        } catch (e: CancellationException) {
+            // Propagate cancellation without showing error notification
+            Timber.i("WebCal sync cancelled")
+            throw e
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to sync WebCal subscriptions for account ${account.accountName}")
+            NotificationHelper.showErrorNotification(
+                applicationContext,
+                AppError.SyncFailed("Failed to sync calendar subscriptions"),
+                account.accountName,
+                account.id
+            )
+        }
+    }
+
     private suspend fun syncCalendars(
         account: com.davy.domain.model.Account,
         calendarId: Long = -1L,
@@ -429,31 +456,7 @@ class SyncWorker @AssistedInject constructor(
             }
 
             // Only sync WebCal when explicitly requested (forceWebCal)
-            if (forceWebCal) {
-                try {
-                    val webCalResults = webCalSyncService.syncAccountSubscriptions(account.id, force = true)
-                    Timber.d("WebCal sync processed ${webCalResults.size} subscriptions for ${account.accountName}")
-                    webCalResults.forEach { (subscriptionId, result) ->
-                        when (result) {
-                            is com.davy.sync.webcal.WebCalSyncResult.Success -> Timber.d("WebCal subscription $subscriptionId synced (${result.eventsUpdated} events)")
-                            is com.davy.sync.webcal.WebCalSyncResult.Error -> Timber.e("WebCal subscription $subscriptionId failed: ${result.errorMessage}")
-                            is com.davy.sync.webcal.WebCalSyncResult.NotModified -> Timber.d("WebCal subscription $subscriptionId not modified")
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    // Propagate cancellation without showing error notification
-                    Timber.i("WebCal sync cancelled")
-                    throw e
-                } catch (e: Exception) {
-                    Timber.e(e, "Failed to sync WebCal subscriptions for account ${account.accountName}")
-                    NotificationHelper.showErrorNotification(
-                        applicationContext,
-                        AppError.SyncFailed("Failed to sync calendar subscriptions"),
-                        account.accountName,
-                        account.id
-                    )
-                }
-            }
+            if (forceWebCal) syncWebCal(account)
         } catch (e: CancellationException) {
             Timber.i("Calendar sync cancelled")
             return

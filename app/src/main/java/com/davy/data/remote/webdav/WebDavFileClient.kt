@@ -19,6 +19,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 import javax.xml.parsers.DocumentBuilderFactory
@@ -59,7 +60,12 @@ class DavDownload(
  * arrive on binder threads and workers already run off the main thread.
  */
 @Singleton
-class WebDavFileClient @Inject constructor(private val httpClient: OkHttpClient) {
+class WebDavFileClient(private val httpClient: OkHttpClient, private val transferTimeoutSeconds: Long) {
+
+    @Inject constructor(httpClient: OkHttpClient) : this(httpClient, TRANSFER_TIMEOUT_SECONDS)
+
+    /** MOVE and COPY of a large folder answer only when the server is done, often after the normal read timeout. */
+    private val transferClient by lazy { httpClient.newBuilder().readTimeout(transferTimeoutSeconds, TimeUnit.SECONDS).build() }
 
     fun list(url: HttpUrl, auth: DavAuth, depth: Int = 1): List<DavResource> {
         val request = request(url, auth)
@@ -112,9 +118,9 @@ class WebDavFileClient @Inject constructor(private val httpClient: OkHttpClient)
 
     fun delete(url: HttpUrl, auth: DavAuth) = simple(request(url, auth).delete(), "DELETE")
 
-    fun move(from: HttpUrl, to: HttpUrl, auth: DavAuth) = simple(transfer("MOVE", from, to, auth), "MOVE")
+    fun move(from: HttpUrl, to: HttpUrl, auth: DavAuth) = simple(transfer("MOVE", from, to, auth), "MOVE", transferClient)
 
-    fun copy(from: HttpUrl, to: HttpUrl, auth: DavAuth) = simple(transfer("COPY", from, to, auth), "COPY")
+    fun copy(from: HttpUrl, to: HttpUrl, auth: DavAuth) = simple(transfer("COPY", from, to, auth), "COPY", transferClient)
 
     /** RFC 5397 current-user-principal of [url], or null when the server does not report one. */
     fun currentUserPrincipal(url: HttpUrl, auth: DavAuth): HttpUrl? {
@@ -225,8 +231,8 @@ class WebDavFileClient @Inject constructor(private val httpClient: OkHttpClient)
         }
     }
 
-    internal fun execute(builder: Request.Builder, what: String): Response {
-        val response = httpClient.newCall(builder.build()).execute()
+    internal fun execute(builder: Request.Builder, what: String, client: OkHttpClient = httpClient): Response {
+        val response = client.newCall(builder.build()).execute()
         if (!response.isSuccessful) {
             response.close()
             throw httpError(response, what)
@@ -240,8 +246,8 @@ class WebDavFileClient @Inject constructor(private val httpClient: OkHttpClient)
     private fun transfer(method: String, from: HttpUrl, to: HttpUrl, auth: DavAuth) =
         request(from, auth).method(method, null).header("Destination", to.toString()).header("Overwrite", "F")
 
-    private fun simple(builder: Request.Builder, what: String) {
-        execute(builder, what).close()
+    private fun simple(builder: Request.Builder, what: String, client: OkHttpClient = httpClient) {
+        execute(builder, what, client).close()
     }
 
     private fun httpError(response: Response, what: String): DavHttpException {
@@ -259,6 +265,7 @@ class WebDavFileClient @Inject constructor(private val httpClient: OkHttpClient)
         private const val SHARE_TYPE_LINK = 3
         private const val WRITE_PERMISSIONS = 2 or 4 or 8
         private const val OC = "http://owncloud.org/ns"
+        private const val TRANSFER_TIMEOUT_SECONDS = 600L
 
         private fun xmlEscape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 

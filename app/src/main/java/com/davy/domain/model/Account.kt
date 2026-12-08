@@ -1,6 +1,7 @@
 package com.davy.domain.model
 
 import androidx.compose.runtime.Immutable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * Domain model representing a Nextcloud server account.
@@ -65,7 +66,8 @@ data class Account(
         return copy(filesEnabled = true, filesUrl = url, filesCertificateFingerprint = accepted ?: kept)
     }
 
-    private fun hostOf(url: String?): String? = url?.let { runCatching { java.net.URI(it).host?.lowercase() }.getOrNull() }
+    // Same parser as the pin lookup: java.net.URI has no host for underscore or non-ASCII names.
+    private fun hostOf(url: String?): String? = url?.toHttpUrlOrNull()?.host
 }
 
 /**

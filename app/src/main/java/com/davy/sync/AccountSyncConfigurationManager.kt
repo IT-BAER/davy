@@ -197,10 +197,11 @@ class AccountSyncConfigurationManager @Inject constructor(
             PinSyncWorker.cancel(context, accountId)
         }
         if (account != null && !account.hasSyncEnabled()) {
-            Timber.d("Account $accountId has no calendar, contacts or tasks: no DAV sync jobs")
+            // WebCal subscriptions need no DAV server, so they keep their job.
+            Timber.d("Account $accountId has no calendar, contacts or tasks: WebCal job only")
             syncManager.cancelServiceSync(accountId, SyncManager.SYNC_TYPE_CALENDAR)
             syncManager.cancelServiceSync(accountId, SyncManager.SYNC_TYPE_CONTACTS)
-            syncManager.cancelServiceSync(accountId, "webcal")
+            scheduleWebCalSync(accountId, prefs.getInt("webcal_sync_interval", 60), effectiveWifiOnly, preserve)
             return
         }
         
@@ -252,8 +253,10 @@ class AccountSyncConfigurationManager @Inject constructor(
             syncManager.cancelServiceSync(accountId, SyncManager.SYNC_TYPE_CONTACTS)
         }
         
-        // Schedule WebCAL sync
-        val webCalInterval = prefs.getInt("webcal_sync_interval", 60)
+        scheduleWebCalSync(accountId, prefs.getInt("webcal_sync_interval", 60), effectiveWifiOnly, preserve)
+    }
+
+    private suspend fun scheduleWebCalSync(accountId: Long, webCalInterval: Int, effectiveWifiOnly: Boolean, preserve: Boolean) {
         if (webCalInterval > 0) {
             Timber.d("Scheduling WebCAL sync: interval=${webCalInterval}min, wifiOnly=$effectiveWifiOnly, preserve=$preserve")
             if (preserve) {

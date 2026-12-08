@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -110,9 +111,13 @@ class FileRepository(
     private val refreshFailures = ConcurrentHashMap<String, Failure>()
     private val revalidated = ConcurrentHashMap<String, Long>()
 
-    /** ETags our own uploads replaced, per path, and the ETag they led to. Process lifetime only. */
-    private class OwnUploads(val replaced: MutableSet<String>, var latest: String)
+    /**
+     * ETags our own uploads replaced, per path, and the ETag they led to. Kept in each account's
+     * upload folder, so a save queued before a restart is no conflict after it.
+     */
+    private class OwnUploads(val replaced: LinkedHashSet<String>, var latest: String)
     private val ownUploads = ConcurrentHashMap<String, OwnUploads>()
+    private val ownUploadsLoaded = mutableSetOf<Long>()
 
     /** Search support per account, with the files URL it was measured for. */
     private val searchSupport = ConcurrentHashMap<Long, Pair<HttpUrl, Boolean>>()
@@ -121,6 +126,16 @@ class FileRepository(
 
     /** Guards every read-then-write of local rows, so a save never interleaves with a download, adoption or cleanup. Not reentrant; no network call under it. */
     private val localLock = Mutex()
+
+    /** Serializes rename, move and copy, network call included. Taken before [transferGate] and [localLock]. */
+    private val transferLock = Mutex()
+
+    /** Destinations of the running transfer, keyed like [key]; a save under one waits until the transfer ends. Held briefly, before [localLock]. */
+    private val transferGate = Mutex()
+    private val transferTargets = mutableMapOf<String, CompletableDeferred<Unit>>()
+
+    /** Upload files of saves still open or not yet recorded in this process; [recoverSaves] leaves them alone. */
+    private val openSaves = ConcurrentHashMap.newKeySet<String>()
 
     suspend fun account(accountId: Long): FilesAccount =
         accounts.get(accountId) ?: throw FileNotFoundException("No file account $accountId")
@@ -262,6 +277,21 @@ class FileRepository(
 
     private suspend fun transfer(accountId: Long, from: String, to: String, copy: Boolean): String {
         require(from != "") { "The root cannot be moved" }
+        return transferLock.withLock {
+            // Registered before the unsent-edit check, so a save at the destination is either seen there or waits.
+            val target = key(accountId, to)
+            val done = CompletableDeferred<Unit>()
+            transferGate.withLock { transferTargets[target] = done }
+            try {
+                transferLocked(accountId, from, to, copy)
+            } finally {
+                withContext(NonCancellable) { transferGate.withLock { transferTargets.remove(target) } }
+                done.complete(Unit)
+            }
+        }
+    }
+
+    private suspend fun transferLocked(accountId: Long, from: String, to: String, copy: Boolean): String {
         // A queued upload carries its path; an edit with none waiting (refused, Files off) moves along.
         // Local rows at the destination are deleted below, so any unsent edit there blocks.
         val moving = if (copy) emptyList() else fileDao.getLocalSubtree(accountId, from).filter { it.dirty && uploadWaiting(accountId, it.path) }
@@ -277,16 +307,24 @@ class FileRepository(
             } catch (e: DavHttpException) {
                 // With Overwrite: F, 412 means the destination name is taken (RFC 4918 9.8.5, 9.9.4).
                 if (e.code == 412) throw NameClashException(to.substringAfterLast('/')) else throw e
+            } catch (e: IOException) {
+                // The answer was lost (timeout, dropped connection); a move may have finished anyway: done when
+                // the source is gone and the destination exists. A copy's destination could be an older file or half a folder.
+                val done = !copy && runCatching { client.stat(fromUrl, account.auth) == null && client.stat(toUrl, account.auth) != null }.getOrDefault(false)
+                if (!done) throw e
             }
         }
-        // Whatever the cache knew at the destination is stale now.
-        forgetSubtree(accountId, to, deleteFiles = true)
-        if (!copy) {
-            fileDao.deleteEntrySubtree(accountId, from)
-            fileDao.moveLocalSubtree(accountId, from, to)
-            fileDao.movePinSubtree(accountId, from, to)
-            invalidate(accountId, DavPaths.parentPath(from))
+        // Whatever the cache knew at the destination is stale now. One lock section, so a download
+        // recorded at the destination cannot land between the cleanup and the move.
+        localLock.withLock {
+            forgetSubtreeLocked(accountId, to, deleteFiles = true)
+            if (!copy) {
+                fileDao.deleteEntrySubtree(accountId, from)
+                fileDao.moveLocalSubtree(accountId, from, to)
+                fileDao.movePinSubtree(accountId, from, to)
+            }
         }
+        if (!copy) invalidate(accountId, DavPaths.parentPath(from))
         invalidate(accountId, DavPaths.parentPath(to))
         return to
     }
@@ -301,21 +339,23 @@ class FileRepository(
         val account = account(accountId)
         val key = key(accountId, path)
         // A save that started from an ETag our own earlier upload replaced is not a conflict.
+        withContext(io) { loadOwnUploads(accountId) }
         val ifMatch = ownUploads[key]?.takeIf { expectedEtag in it.replaced }?.latest ?: expectedEtag
         val etag = try {
             send(account, path, source, ifMatch = ifMatch, createOnly = ifMatch == null).also { newEtag ->
                 if (ifMatch != null && newEtag != null) {
-                    val own = ownUploads.getOrPut(key) { OwnUploads(mutableSetOf(), newEtag) }
-                    synchronized(own) {
-                        own.replaced += ifMatch
-                        expectedEtag?.let { own.replaced += it }
-                        own.latest = newEtag
-                    }
-                } else {
-                    ownUploads.remove(key)
+                    rememberOwnUpload(accountId, key, ifMatch, expectedEtag, newEtag)
+                } else if (ownUploads.remove(key) != null) {
+                    withContext(io) { saveOwnUploads(accountId) }
                 }
             }
         } catch (e: PreconditionFailedException) {
+            // A resend of an upload that went through before the process died: nothing to keep apart.
+            serverHolds(account, path, source)?.let { held ->
+                if (ifMatch != null && held.etag != null) rememberOwnUpload(accountId, key, ifMatch, expectedEtag, held.etag)
+                afterUpload(accountId, path, held.etag, source.length())
+                return UploadResult(path, held.etag, conflict = false)
+            }
             val conflictName = DavPaths.conflictName(path.substringAfterLast('/'), LocalDateTime.now(clock))
             for (n in 1..MAX_NAME_ATTEMPTS) {
                 val conflictPath = join(DavPaths.parentPath(path), DavPaths.numberedName(conflictName, n, isDir = false))
@@ -343,6 +383,44 @@ class FileRepository(
             } else {
                 client.put(url, account.auth, source.asRequestBody(mimeFor(path).toMediaType()), ifMatch, createOnly)
             }
+        }
+    }
+
+    /** Our upload replaced [ifMatch] (and [expectedEtag]) with [newEtag]. */
+    private suspend fun rememberOwnUpload(accountId: Long, key: String, ifMatch: String, expectedEtag: String?, newEtag: String) {
+        // A save from a version we did not write starts a new chain: older ETags must conflict again.
+        val own = ownUploads.compute(key) { _, chain ->
+            chain?.takeIf { expectedEtag in it.replaced || expectedEtag == it.latest } ?: OwnUploads(linkedSetOf(), newEtag)
+        }!!
+        synchronized(own) {
+            own.replaced += ifMatch
+            expectedEtag?.let { own.replaced += it }
+            while (own.replaced.size > MAX_OWN_ETAGS) own.replaced.remove(own.replaced.first())
+            own.latest = newEtag
+        }
+        withContext(io) { saveOwnUploads(accountId) }
+    }
+
+    private class Held(val etag: String?)
+
+    /** The server file when its bytes equal [source]; null when they differ or cannot be read. */
+    private suspend fun serverHolds(account: FilesAccount, path: String, source: File): Held? = withContext(io) {
+        try {
+            client.get(DavPaths.urlFor(account.filesUrl, path), account.auth).use { download ->
+                if (download.totalLength != null && download.totalLength != source.length()) return@withContext null
+                val same = source.inputStream().buffered().use { local -> sameBytes(local, download.body.buffered()) }
+                if (same) Held(download.etag) else null
+            }
+        } catch (e: IOException) {
+            null
+        }
+    }
+
+    private fun sameBytes(a: java.io.InputStream, b: java.io.InputStream): Boolean {
+        while (true) {
+            val byte = a.read()
+            if (byte != b.read()) return false
+            if (byte == -1) return true
         }
     }
 
@@ -457,8 +535,26 @@ class FileRepository(
         File(dirs.pins, "$accountId/${UUID.randomUUID()}").also { it.parentFile?.mkdirs() }
 
     /** A saved file waiting for upload becomes the local copy, so reads see the edit before the upload. */
-    suspend fun recordPendingUpload(accountId: Long, path: String, baseEtag: String?, file: File) =
-        recordLocal(accountId, path, baseEtag, file, dirty = true)
+    suspend fun recordPendingUpload(accountId: Long, path: String, baseEtag: String?, file: File): FileLocalEntity =
+        recordSave(accountId, path, baseEtag, file) { true }!!
+
+    /**
+     * Records [file] as the unsent edit of [path] once no transfer runs into [path]. [accept] sees the
+     * current row in the same lock section as the record, so no save can land between them. Null when refused.
+     */
+    private suspend fun recordSave(accountId: Long, path: String, baseEtag: String?, file: File, accept: (FileLocalEntity?) -> Boolean): FileLocalEntity? {
+        val key = key(accountId, path)
+        while (true) {
+            val busy = transferGate.withLock {
+                transferTargets.entries.firstOrNull { (target, _) -> key == target || key.startsWith("$target/") }?.value
+                    ?: return localLock.withLock {
+                        if (!accept(fileDao.getLocal(accountId, path))) null
+                        else recordLocalLocked(accountId, path, baseEtag, file, dirty = true, pinned = null, download = false)
+                    }
+            }
+            busy.await()
+        }
+    }
 
     /** True while [file] is still the unsent edit of [path]; false once it moved with a rename or was replaced. */
     suspend fun isPendingUpload(accountId: Long, path: String, file: File): Boolean =
@@ -467,6 +563,65 @@ class FileRepository(
     /** A file for content waiting to be uploaded; outside the cache, so the system does not clear it. */
     fun newUploadFile(accountId: Long): File =
         File(dirs.uploads, "$accountId/${UUID.randomUUID()}").also { it.parentFile?.mkdirs() }
+
+    /** An upload file for a save; [recoverSaves] leaves it alone while this process owns it. */
+    fun newSaveFile(accountId: Long): File = newUploadFile(accountId).also { openSaves += it.path }
+
+    /**
+     * The writer closed [file] without error: from now on it is a complete save of [path] from [baseEtag].
+     * A note beside it lets [recoverSaves] finish the save if the process dies before [saveQueued].
+     */
+    fun armSave(file: File, path: String, baseEtag: String?) {
+        val part = File(saveNote(file).path + ".part")
+        // Line 1 the ETag (never holds a line break), the rest the path.
+        part.writeText("${baseEtag.orEmpty()}\n$path")
+        if (!part.renameTo(saveNote(file))) part.delete()
+    }
+
+    /** The save is recorded and its upload queued: nothing left to recover. */
+    fun saveQueued(file: File) {
+        saveNote(file).delete()
+        openSaves -= file.path
+    }
+
+    /** A save whose write failed: the file and its note go. */
+    fun discardSave(file: File) {
+        file.delete()
+        saveNote(file).delete()
+        openSaves -= file.path
+    }
+
+    class RecoveredSave(val accountId: Long, val path: String, val file: File, val baseEtag: String?)
+
+    /**
+     * Finishes saves of [accountIds] that a dead process closed but never queued: each is recorded (a newer
+     * unsent edit of the same path wins) and returned for the caller to enqueue. Saves never closed stay out.
+     */
+    suspend fun recoverSaves(accountIds: Set<Long>): List<RecoveredSave> {
+        val recovered = mutableListOf<RecoveredSave>()
+        for (accountId in accountIds) {
+            val notes = File(dirs.uploads, "$accountId").listFiles { f -> f.name.endsWith(SAVE_NOTE) || f.name.endsWith("$SAVE_NOTE.part") } ?: continue
+            for (note in notes) {
+                val file = File(note.path.removeSuffix(".part").removeSuffix(SAVE_NOTE))
+                if (file.path in openSaves) continue
+                val text = if (note.name.endsWith(".part")) null else runCatching { note.readText() }.getOrNull()
+                val path = text?.substringAfter('\n', "")
+                if (text == null || !file.exists() || path.isNullOrEmpty()) {
+                    note.delete()
+                    continue
+                }
+                val baseEtag = text.substringBefore('\n').ifEmpty { null }
+                val local = recordSave(accountId, path, baseEtag, file) { old ->
+                    old == null || old.localPath == file.path || !old.dirty || File(old.localPath).lastModified() < file.lastModified()
+                }
+                if (local == null) file.delete() else recovered += RecoveredSave(accountId, path, file, baseEtag)
+                note.delete()
+            }
+        }
+        return recovered
+    }
+
+    private fun saveNote(file: File) = File(file.path + SAVE_NOTE)
 
     /**
      * Registers [file] as the local copy of [path]; a previous copy in another file is deleted.
@@ -539,6 +694,7 @@ class FileRepository(
         File(dirs.cache, "$accountId/$THUMBS").deleteRecursively()
         val prefix = "$accountId/"
         listOf(refreshFailures, revalidated, ownUploads).forEach { map -> map.keys.removeIf { it.startsWith(prefix) } }
+        synchronized(ownUploadsLoaded) { ownUploadsFile(accountId).delete() }
         noPreview.removeIf { it.startsWith(prefix) }
     }
 
@@ -787,13 +943,17 @@ class FileRepository(
     private fun File.isIn(dir: File) =canonicalPath.startsWith(dir.canonicalPath + File.separator)
 
     private suspend fun forgetSubtree(accountId: Long, path: String, deleteFiles: Boolean) {
+        if (deleteFiles) localLock.withLock { forgetSubtreeLocked(accountId, path, deleteFiles = true) }
+        else fileDao.deleteEntrySubtree(accountId, path)
+    }
+
+    /** [forgetSubtree] for a caller that holds [localLock]. */
+    private suspend fun forgetSubtreeLocked(accountId: Long, path: String, deleteFiles: Boolean) {
         fileDao.deleteEntrySubtree(accountId, path)
         if (!deleteFiles) return
-        localLock.withLock {
-            fileDao.getLocalSubtree(accountId, path).forEach { local ->
-                File(local.localPath).delete()
-                fileDao.deleteLocal(local.id)
-            }
+        fileDao.getLocalSubtree(accountId, path).forEach { local ->
+            File(local.localPath).delete()
+            fileDao.deleteLocal(local.id)
         }
         fileDao.deletePinSubtree(accountId, path)
     }
@@ -815,6 +975,35 @@ class FileRepository(
 
     private fun key(accountId: Long, path: String) = "$accountId/$path"
 
+    private fun ownUploadsFile(accountId: Long) = File(dirs.uploads, "$accountId/$OWN_UPLOADS")
+
+    /** One line per path: latest ETag, replaced ETags (space separated), path. ETags hold no whitespace. */
+    private fun loadOwnUploads(accountId: Long) = synchronized(ownUploadsLoaded) {
+        if (!ownUploadsLoaded.add(accountId)) return@synchronized
+        val file = ownUploadsFile(accountId)
+        if (!file.exists()) return@synchronized
+        file.forEachLine { line ->
+            val parts = line.split('\t', limit = 3)
+            if (parts.size == 3) ownUploads.putIfAbsent(key(accountId, parts[2]), OwnUploads(LinkedHashSet(parts[1].split(' ').filter { it.isNotEmpty() }), parts[0]))
+        }
+    }
+
+    private fun saveOwnUploads(accountId: Long) = synchronized(ownUploadsLoaded) {
+        val prefix = "$accountId/"
+        val lines = ownUploads.entries.filter { it.key.startsWith(prefix) }.mapNotNull { (k, own) ->
+            val path = k.removePrefix(prefix).takeIf { '\n' !in it && '\r' !in it } ?: return@mapNotNull null
+            synchronized(own) { "${own.latest}\t${own.replaced.joinToString(" ")}\t$path" }
+        }
+        val file = ownUploadsFile(accountId).also { it.parentFile?.mkdirs() }
+        val part = File(file.path + ".part")
+        part.writeText(lines.joinToString("\n"))
+        // rename replaces the file on Android; elsewhere the old one goes first.
+        if (!part.renameTo(file)) {
+            file.delete()
+            part.renameTo(file)
+        }
+    }
+
     private fun join(parent: String, name: String) = if (parent.isEmpty()) name else "$parent/$name"
 
     companion object {
@@ -823,6 +1012,9 @@ class FileRepository(
         const val DEFAULT_CACHE_LIMIT = 500L * 1024 * 1024
         private const val MAX_NAME_ATTEMPTS = 50
         private const val THUMBS = "thumbs"
+        private const val OWN_UPLOADS = "own-uploads"
+        private const val MAX_OWN_ETAGS = 16
+        private const val SAVE_NOTE = ".save"
         private val PLAIN_ID = Regex("[0-9A-Za-z]{1,64}")
         /** Types the Nextcloud preview endpoint may render; it answers 404 where no provider is enabled. */
         private val PREVIEW_TYPES = listOf("image/", "video/", "text/", "application/pdf")

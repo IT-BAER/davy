@@ -291,28 +291,38 @@ class DavyDocumentsProvider : DocumentsProvider() {
      */
     private fun openForWrite(accountId: Long, path: String, mode: String): ParcelFileDescriptor {
         val entry = runBlocking { repository.entryForWrite(accountId, path) }
-        val temp = repository.newUploadFile(accountId)
-        val keepContent = ('r' in mode || 'a' in mode) && 't' !in mode
-        if (keepContent && entry != null) {
-            val source = io { repository.cachedFile(accountId, path, entry.etag) ?: repository.download(accountId, path) }
-            source.copyTo(temp, overwrite = true)
-        } else {
-            temp.createNewFile()
-        }
         val baseEtag = entry?.etag
+        val temp = repository.newSaveFile(accountId)
+        val keepContent = ('r' in mode || 'a' in mode) && 't' !in mode
         val context = ctx.applicationContext
         val pfdMode = ParcelFileDescriptor.parseMode(mode) or ParcelFileDescriptor.MODE_CREATE
-        return ParcelFileDescriptor.open(temp, pfdMode, ioHandler) { error ->
-            if (error != null) {
-                Timber.w(error, "Write of %s failed, nothing uploaded", path)
-                temp.delete()
-                return@open
+        val pfd = try {
+            if (keepContent && entry != null) {
+                val source = io { repository.cachedFile(accountId, path, entry.etag) ?: repository.download(accountId, path) }
+                source.copyTo(temp, overwrite = true)
+            } else {
+                temp.createNewFile()
             }
-            scope.launch {
-                repository.recordPendingUpload(accountId, path, baseEtag, temp)
-                FileUploadWorker.enqueue(context, accountId, path, temp, baseEtag)
+            ParcelFileDescriptor.open(temp, pfdMode, ioHandler) { error ->
+                if (error != null) {
+                    Timber.w(error, "Write of %s failed, nothing uploaded", path)
+                    repository.discardSave(temp)
+                    return@open
+                }
+                // Closed cleanly: a complete save, recovered at the next start if this process dies before it is queued.
+                repository.armSave(temp, path, baseEtag)
+                scope.launch {
+                    repository.recordPendingUpload(accountId, path, baseEtag, temp)
+                    FileUploadWorker.enqueue(context, accountId, path, temp, baseEtag)
+                    repository.saveQueued(temp)
+                }
             }
+        } catch (e: Throwable) {
+            // No descriptor was handed out, so nothing was saved.
+            repository.discardSave(temp)
+            throw e
         }
+        return pfd
     }
 
     private fun addEntry(cursor: MatrixCursor, entry: FileEntryEntity, thumbnail: Boolean) {

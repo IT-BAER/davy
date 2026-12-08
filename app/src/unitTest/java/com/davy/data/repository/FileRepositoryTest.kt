@@ -8,7 +8,10 @@ import com.davy.data.remote.webdav.DavAuth
 import com.davy.data.remote.webdav.WebDavFileClient
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
@@ -28,6 +31,8 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class FileRepositoryTest {
 
@@ -50,7 +55,8 @@ class FileRepositoryTest {
     private fun repo(
         basePath: String = "/dav/",
         chunkThreshold: Long = 10L * 1024 * 1024,
-        uploadWaiting: suspend (Long, String) -> Boolean = { _, _ -> true }
+        uploadWaiting: suspend (Long, String) -> Boolean = { _, _ -> true },
+        client: WebDavFileClient = WebDavFileClient(OkHttpClient())
     ): FileRepository {
         val account = FilesAccount(1, "Test", server.url(basePath), DavAuth("alice", "secret"))
         val source = object : FilesAccountSource {
@@ -58,7 +64,7 @@ class FileRepositoryTest {
             override suspend fun all() = listOf(account)
         }
         val dirs = FileCacheDirs(File(tmp, "cache"), File(tmp, "pins"), File(tmp, "uploads"))
-        return FileRepository(dao, source, WebDavFileClient(OkHttpClient()), dirs, clock, chunkThreshold, chunkSize = 10, uploadWaiting = uploadWaiting)
+        return FileRepository(dao, source, client, dirs, clock, chunkThreshold, chunkSize = 10, uploadWaiting = uploadWaiting)
     }
 
     private fun multistatus(vararg items: String) = MockResponse().setResponseCode(207)
@@ -141,6 +147,7 @@ class FileRepositoryTest {
         val repo = repo()
         val source = File(tmp, "src.pdf").apply { writeText("data") }
         server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("ETag", "\"theirs\"").setBody("diff"))
         server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"c1\""))
 
         val result = repo.upload(1, "docs/Bericht.final.pdf", source, expectedEtag = "\"old\"")
@@ -149,6 +156,7 @@ class FileRepositoryTest {
         assertThat(result.path).isEqualTo("docs/Bericht.final (conflict 2026-12-07 2305).pdf")
         assertThat(result.etag).isEqualTo("\"c1\"")
         assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"old\"")
+        assertThat(server.takeRequest().method).isEqualTo("GET")
         val copy = server.takeRequest()
         assertThat(copy.getHeader("If-None-Match")).isEqualTo("*")
         assertThat(copy.body.readUtf8()).isEqualTo("data")
@@ -169,6 +177,117 @@ class FileRepositoryTest {
         assertThat(second.conflict).isFalse()
         assertThat(List(3) { server.takeRequest().getHeader("If-Match") })
             .containsExactly("\"base\"", "\"n1\"", "\"n2\"").inOrder()
+    }
+
+    @Test
+    fun `LOW-2 a save from the replaced etag follows our own upload after a restart`() = runTest {
+        val source = File(tmp, "s.txt").apply { writeText("v1") }
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n1\""))
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n2\""))
+        repo().upload(1, "s.txt", source, expectedEtag = "\"base\"")
+
+        // A new repository is what the next process sees.
+        val second = repo().upload(1, "s.txt", source, expectedEtag = "\"base\"")
+
+        assertThat(second.conflict).isFalse()
+        assertThat(List(2) { server.takeRequest().getHeader("If-Match") }).containsExactly("\"base\"", "\"n1\"").inOrder()
+    }
+
+    @Test
+    fun `RV-M5 a resent upload the server already holds is no conflict`() = runTest {
+        val repo = repo()
+        val source = File(tmp, "s.txt").apply { writeText("same") }
+        // The first send succeeded, but the process died before it noted the new ETag.
+        server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("ETag", "\"n1\"").setBody("same"))
+
+        val result = repo.upload(1, "s.txt", source, expectedEtag = "\"base\"")
+
+        assertThat(result.conflict).isFalse()
+        assertThat(result.path).isEqualTo("s.txt")
+        assertThat(result.etag).isEqualTo("\"n1\"")
+        assertThat(server.requestCount).isEqualTo(2)
+
+        // A second save queued from the same base follows the upload the server held.
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n2\""))
+        assertThat(repo.upload(1, "s.txt", source, expectedEtag = "\"base\"").conflict).isFalse()
+        server.takeRequest(); server.takeRequest()
+        assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"n1\"")
+    }
+
+    @Test
+    fun `RV-C3 a closed save the process never recorded is recovered at the next start`() = runTest {
+        val first = repo()
+        // Never closed: the writer may not be done, so it is not a save.
+        first.newSaveFile(1).writeText("half")
+        val closed = first.newSaveFile(1).apply { writeText("edit") }
+        first.armSave(closed, "docs/a.txt", "\"e0\"")
+        // Still this process's: not an orphan.
+        assertThat(first.recoverSaves(setOf(1))).isEmpty()
+
+        // The process died before the close callback recorded the save.
+        val recovered = repo().recoverSaves(setOf(1))
+
+        assertThat(recovered.map { it.path to it.baseEtag }).containsExactly("docs/a.txt" to "\"e0\"")
+        val local = dao.getLocal(1, "docs/a.txt")!!
+        assertThat(local.dirty).isTrue()
+        assertThat(File(local.localPath).readText()).isEqualTo("edit")
+        assertThat(recovered.single().file.path).isEqualTo(local.localPath)
+
+        // Recorded, but the process died before the upload was queued: handed back for the queue.
+        val third = repo()
+        val saved = third.newSaveFile(1).apply { writeText("x") }
+        third.armSave(saved, "b.txt", null)
+        third.recordPendingUpload(1, "b.txt", null, saved)
+        assertThat(repo().recoverSaves(setOf(1)).map { it.path }).containsExactly("b.txt")
+
+        val fourth = repo()
+        val queued = fourth.newSaveFile(1).apply { writeText("y") }
+        fourth.armSave(queued, "c.txt", null)
+        fourth.recordPendingUpload(1, "c.txt", null, queued)
+        fourth.saveQueued(queued)
+        assertThat(repo().recoverSaves(setOf(1))).isEmpty()
+    }
+
+    @Test
+    fun `RV-C3 recovery never replaces a newer save that lands while it runs`() = runTest {
+        val dead = repo()
+        val orphan = dead.newSaveFile(1).apply { writeText("old"); setLastModified(1_000_000) }
+        dead.armSave(orphan, "a.txt", null)
+        val live = repo()
+        val fresh = live.newSaveFile(1).apply { writeText("new"); setLastModified(2_000_000) }
+        val scope = this
+        var save: kotlinx.coroutines.Deferred<*>? = null
+        dao.afterGetLocal = {
+            dao.afterGetLocal = null
+            save = scope.async { live.armSave(fresh, "a.txt", null); live.recordPendingUpload(1, "a.txt", null, fresh) }
+            kotlinx.coroutines.yield()
+        }
+
+        live.recoverSaves(setOf(1))
+        save!!.await()
+
+        assertThat(dao.getLocal(1, "a.txt")!!.localPath).isEqualTo(fresh.path)
+        assertThat(fresh.readText()).isEqualTo("new")
+    }
+
+    @Test
+    fun `RV-C1 a save from before someone else's change conflicts instead of overwriting it`() = runTest {
+        val repo = repo()
+        val source = File(tmp, "s.txt").apply { writeText("v") }
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n1\""))
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n3\""))
+        server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("ETag", "\"n3\"").setBody("w"))
+        server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"c\""))
+        repo.upload(1, "s.txt", source, expectedEtag = "\"base\"")
+        // Someone else saved n2 on the server; the user opened that and saved it.
+        repo.upload(1, "s.txt", source, expectedEtag = "\"n2\"")
+
+        val stale = repo.upload(1, "s.txt", source, expectedEtag = "\"base\"")
+
+        assertThat(stale.conflict).isTrue()
+        assertThat(List(3) { server.takeRequest().getHeader("If-Match") }).containsExactly("\"base\"", "\"n2\"", "\"base\"").inOrder()
     }
 
     @Test
@@ -350,6 +469,106 @@ class FileRepositoryTest {
         // A job queued for the old path just after the move finds no edit of its own there.
         assertThat(repo.isPendingUpload(1, "docs/sub/a.txt", edit)).isFalse()
         assertThat(repo.isPendingUpload(1, "papers/sub/a.txt", edit)).isTrue()
+    }
+
+    @Test
+    fun `LOW-9 a save that lands at the destination while the move runs is kept`() = runTest {
+        val repo = repo()
+        val moveStarted = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "MOVE") {
+                    moveStarted.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                return MockResponse().setResponseCode(201)
+            }
+        }
+        val move = async { repo.move(1, "a.txt", "docs") }
+        moveStarted.await()
+
+        val edit = File(tmp, "edit").apply { writeText("mine") }
+        val save = async { repo.recordPendingUpload(1, "docs/a.txt", null, edit) }
+        // Room for the save to run while the MOVE is still open.
+        withContext(Dispatchers.IO) { Thread.sleep(300) }
+        release.countDown()
+        move.await()
+        save.await()
+
+        val local = dao.getLocal(1, "docs/a.txt")
+        assertThat(local?.dirty).isTrue()
+        assertThat(local?.localPath).isEqualTo(edit.path)
+        assertThat(edit.readText()).isEqualTo("mine")
+    }
+
+    @Test
+    fun `RV-U1 a move whose answer timed out counts when the server shows it done`() = runTest {
+        val repo = repo(client = WebDavFileClient(OkHttpClient(), transferTimeoutSeconds = 1))
+        repo.recordLocal(1, "a.txt", "\"e\"", File(tmp, "cached").apply { writeText("old") })
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(multistatus(file("/dav/docs/a.txt", "\"e\"")))
+
+        assertThat(repo.move(1, "a.txt", "docs")).isEqualTo("docs/a.txt")
+        assertThat(dao.getLocal(1, "docs/a.txt")).isNotNull()
+
+        // The source is still there: the timeout stays an error.
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        server.enqueue(multistatus(file("/dav/b.txt", "\"b\"")))
+        assertThrows<java.io.IOException> { repo.move(1, "b.txt", "docs") }
+
+        // A copy's destination may be an older file or half a folder: a lost answer stays an error.
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        server.enqueue(multistatus(file("/dav/docs/b.txt", "\"other\"")))
+        assertThrows<java.io.IOException> { repo.copy(1, "b.txt", "docs") }
+    }
+
+    @Test
+    fun `RV-M1 a download that lands at the destination during the local move does not break the move`() = runTest {
+        val repo = repo()
+        server.enqueue(MockResponse().setResponseCode(201))
+        repo.recordLocal(1, "a.txt", "\"e\"", File(tmp, "cached").apply { writeText("old") })
+        val scope = this
+        var download: kotlinx.coroutines.Deferred<*>? = null
+        dao.beforeMoveLocal = {
+            dao.beforeMoveLocal = null
+            download = scope.async { repo.recordLocal(1, "docs/a.txt", "\"e\"", File(tmp, "fetched").apply { writeText("server") }, download = true) }
+            kotlinx.coroutines.yield()
+        }
+
+        assertThat(repo.move(1, "a.txt", "docs")).isEqualTo("docs/a.txt")
+        download!!.await()
+
+        assertThat(dao.getLocal(1, "a.txt")).isNull()
+        assertThat(File(dao.getLocal(1, "docs/a.txt")!!.localPath).readText()).isEqualTo("server")
+    }
+
+    @Test
+    fun `RV-C2 a save outside the move destination does not wait for the move`() = runTest {
+        val repo = repo()
+        val moveStarted = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "MOVE") {
+                    moveStarted.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                return MockResponse().setResponseCode(201)
+            }
+        }
+        val move = async { repo.move(1, "a.txt", "docs") }
+        moveStarted.await()
+
+        val edit = File(tmp, "edit").apply { writeText("mine") }
+        val recorded = withContext(Dispatchers.IO) {
+            withTimeoutOrNull(2_000) { repo.recordPendingUpload(1, "notes/b.txt", null, edit) }
+        }
+        release.countDown()
+        move.await()
+
+        assertThat(recorded?.dirty).isTrue()
     }
 
     @Test
@@ -828,8 +1047,14 @@ private class FakeFileDao : FileDao {
     override fun pinnedSizeFlow(accountId: Long): Flow<Long> = flowOf(locals.filter { it.pinned && it.accountId == accountId }.sumOf { it.size })
     override suspend fun getDirty(accountId: Long) = locals.filter { it.dirty && it.accountId == accountId }
     override suspend fun touchLocal(id: Long, time: Long) { locals.replaceAll { if (it.id == id) it.copy(lastAccess = time) else it } }
+    var beforeMoveLocal: (suspend () -> Unit)? = null
     override suspend fun moveLocalSubtree(accountId: Long, oldPath: String, newPath: String) {
-        locals.replaceAll { if (it.accountId == accountId) it.copy(path = moved(it.path, oldPath, newPath)) else it }
+        beforeMoveLocal?.invoke()
+        val after = locals.map { if (it.accountId == accountId) it.copy(path = moved(it.path, oldPath, newPath)) else it }
+        // Room's unique index (account_id, path) fails the whole UPDATE.
+        check(after.groupBy { it.accountId to it.path }.all { it.value.size == 1 }) { "UNIQUE constraint failed: file_local.account_id, file_local.path" }
+        locals.clear()
+        locals += after
     }
 
     override suspend fun getPins(accountId: Long) = pins.filter { it.accountId == accountId }.sortedBy { it.path }

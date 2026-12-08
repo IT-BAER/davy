@@ -43,11 +43,16 @@ class FilesAccountWatcher @Inject constructor(
                 }
         }
         scope.launch {
+            var recovered = false
             accountRepository.getAllFlow()
                 .map { accounts -> accounts.map { it.id }.toSet() }
                 .distinctUntilChanged()
                 .collect { ids ->
                     fileRepository.get().deleteFilesExcept(ids).forEach { id -> PinSyncWorker.cancel(context, id) }
+                    if (!recovered) {
+                        recovered = true
+                        recoverSaves(ids)
+                    }
                 }
         }
         scope.launch {
@@ -64,6 +69,20 @@ class FilesAccountWatcher @Inject constructor(
                     }
                     known = urls
                 }
+        }
+    }
+
+    /** Saves a dead process wrote but never recorded go to the upload queue like any other save. */
+    private suspend fun recoverSaves(ids: Set<Long>) {
+        try {
+            fileRepository.get().recoverSaves(ids).forEach { save ->
+                Timber.w("Recovered unsent save of %s", save.path)
+                // Appended like a new save: a job the dead process queued for it finds the file sent and ends.
+                FileUploadWorker.enqueue(context, save.accountId, save.path, save.file, save.baseEtag)
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Timber.e(e, "Recovering unsent saves failed")
         }
     }
 }
