@@ -68,7 +68,7 @@ import com.davy.data.local.entity.WebCalSubscriptionEntity
         FileLocalEntity::class,
         FilePinEntity::class
     ],
-    version = 21,
+    version = 22,
     autoMigrations = [
         AutoMigration(from = 14, to = 15)
     ],
@@ -337,5 +337,14 @@ abstract class DavyDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE accounts ADD COLUMN files_certificate_fingerprint TEXT")
             }
         }
+
+        /** Version 21 to 22: certificate pins of DAV hosts besides the server and files host. */
+        @Suppress("MagicNumber") // Schema versions.
+        val MIGRATION_21_22 =
+            object : Migration(21, 22) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL("ALTER TABLE accounts ADD COLUMN extra_certificate_pins TEXT")
+                }
+            }
     }
 }

@@ -58,7 +58,8 @@ object DatabaseModule {
                 DavyDatabase.MIGRATION_17_18,
                 DavyDatabase.MIGRATION_18_19,
                 DavyDatabase.MIGRATION_19_20,
-                DavyDatabase.MIGRATION_20_21
+                DavyDatabase.MIGRATION_20_21,
+                DavyDatabase.MIGRATION_21_22
             )
             .build()
     }

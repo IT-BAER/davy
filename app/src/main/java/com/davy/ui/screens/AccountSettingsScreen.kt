@@ -26,6 +26,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.davy.ui.viewmodels.AccountDetailViewModel
 import com.davy.ui.util.rememberDebounced
 import com.davy.domain.model.AuthType
+import com.davy.domain.model.HostPins
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1671,6 +1672,8 @@ private fun ServerCertificateSection(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
+    val hostPins = HostPins.parse(account.extraCertificatePins)
+    HostPinTexts(hostPins)
     check?.let { result ->
         Text(
             text = when (result) {
@@ -1685,11 +1688,23 @@ private fun ServerCertificateSection(
         OutlinedButton(onClick = { viewModel.clearCertificateCheck(); viewModel.checkServerCertificate() }) {
             Text(stringResource(id = com.davy.R.string.certificate_check))
         }
-        if (fingerprint != null || filesFingerprint != null) {
+        if (fingerprint != null || filesFingerprint != null || hostPins.isNotEmpty()) {
             TextButton(onClick = viewModel::removeCertificatePin) {
                 Text(stringResource(id = com.davy.R.string.certificate_remove_pin))
             }
         }
     }
     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+}
+
+@Suppress("FunctionNaming") // Composable names start with a capital letter.
+@Composable
+private fun HostPinTexts(hostPins: Map<String, String>) {
+    hostPins.forEach { (host, fingerprint) ->
+        Text(
+            text = stringResource(id = com.davy.R.string.certificate_host_pinned, host, fingerprint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }

@@ -121,7 +121,10 @@ interface AccountDao {
     fun getTasksEnabledFlow(): Flow<List<AccountEntity>>
 
     /** Accounts with a pinned server certificate; blocking, called from TLS handshakes. */
-    @Query("SELECT * FROM accounts WHERE certificate_fingerprint IS NOT NULL OR files_certificate_fingerprint IS NOT NULL")
+    @Query(
+        "SELECT * FROM accounts WHERE certificate_fingerprint IS NOT NULL " +
+            "OR files_certificate_fingerprint IS NOT NULL OR extra_certificate_pins IS NOT NULL",
+    )
     fun getPinnedBlocking(): List<AccountEntity>
 
     /** All accounts; blocking, for network threads. */

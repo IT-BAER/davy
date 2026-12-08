@@ -3,6 +3,7 @@ package com.davy.data.remote.tls
 import android.content.Context
 import com.davy.data.local.dao.AccountDao
 import com.davy.data.local.entity.AccountEntity
+import com.davy.domain.model.HostPins
 import com.davy.ui.util.NotificationHelper
 import dagger.hilt.android.qualifiers.ApplicationContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -15,9 +16,10 @@ import javax.inject.Singleton
 /**
  * Certificate pins accepted by the user, looked up by host.
  *
- * An account pins its server host (certificate_fingerprint) and, when it differs, its files host
- * (files_certificate_fingerprint). While an account or files URL is being set up, the accepted
- * fingerprint is held here until [consumeAccepted] moves it into the account.
+ * An account pins its server host (certificate_fingerprint), when it differs its files host
+ * (files_certificate_fingerprint), and further DAV hosts (extra_certificate_pins). While an account
+ * or files URL is being set up, the accepted fingerprint is held here until [consumeAccepted] moves
+ * it into the account.
  */
 @Singleton
 class CertificatePins @Inject constructor(
@@ -48,6 +50,17 @@ class CertificatePins @Inject constructor(
     fun consumeAccepted(url: String): String? =
         url.toHttpUrlOrNull()?.host?.lowercase()?.let { accepted.remove(it) }
 
+    /** The fingerprint accepted for the host of [url] when that is not the host of [serverUrl], removed on read. */
+    fun consumeAcceptedOtherHost(url: String, serverUrl: String): String? =
+        consumeAcceptedHosts(listOf(url), except = listOf(serverUrl)).values.firstOrNull()
+
+    /** Fingerprints accepted for the hosts of [urls] other than those of [except], removed on read. */
+    fun consumeAcceptedHosts(urls: List<String?>, except: List<String?>): Map<String, String> {
+        val skip = except.mapNotNull { it?.toHttpUrlOrNull()?.host?.lowercase() }.toSet()
+        val hosts = urls.mapNotNull { it?.toHttpUrlOrNull()?.host?.lowercase() }.distinct() - skip
+        return hosts.mapNotNull { host -> accepted.remove(host)?.let { host to it } }.toMap()
+    }
+
     /** Interceptor that reports a rejected certificate of a known account, then rethrows. */
     val notifyingInterceptor = Interceptor { chain ->
         try {
@@ -73,10 +86,11 @@ class CertificatePins @Inject constructor(
     }
 }
 
-/** True when the server or files URL of this account is [host] on [port]; a negative port matches any port. */
+/** True when the server or files URL is [host] on [port] (negative: any port), or [host] has its own pin. */
 internal fun AccountEntity.serves(host: String, port: Int): Boolean =
     listOfNotNull(serverUrl, filesUrl).mapNotNull { it.toHttpUrlOrNull() }
-        .any { it.host.equals(host, ignoreCase = true) && (port < 0 || it.port == port) }
+        .any { it.host.equals(host, ignoreCase = true) && (port < 0 || it.port == port) } ||
+        host.lowercase() in HostPins.parse(extraCertificatePins)
 
 /** Pins of this account for [host]: the account pin on the server host, the files pin (else the account pin) on the files host. */
 internal fun AccountEntity.pinsForHost(host: String): Set<String> {
@@ -84,5 +98,6 @@ internal fun AccountEntity.pinsForHost(host: String): Set<String> {
     val pins = mutableSetOf<String>()
     if (h == serverUrl.toHttpUrlOrNull()?.host) certificateFingerprint?.let { pins += it }
     if (h == filesUrl?.toHttpUrlOrNull()?.host) (filesCertificateFingerprint ?: certificateFingerprint)?.let { pins += it }
+    HostPins.parse(extraCertificatePins)[h]?.let { pins += it }
     return pins
 }

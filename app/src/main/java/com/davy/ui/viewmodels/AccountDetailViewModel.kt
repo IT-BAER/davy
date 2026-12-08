@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.davy.domain.model.Account
 import com.davy.domain.model.AddressBook
 import com.davy.domain.model.Calendar
+import com.davy.domain.model.HostPins
 import com.davy.domain.model.Task
 import com.davy.domain.model.TaskList
 import com.davy.domain.model.TaskPriority
@@ -116,7 +117,8 @@ class AccountDetailViewModel @Inject constructor(
         val account = _account.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                listOfNotNull(account.serverUrl, account.filesUrl).distinct().forEach { url ->
+                val urls = listOfNotNull(account.serverUrl, account.filesUrl) + davUrls()
+                urls.distinctBy { it.toHttpUrlOrNull()?.let { u -> u.host to u.port } }.forEach { url ->
                     httpClient.newCall(okhttp3.Request.Builder().url(url).head().build()).execute().close()
                 }
                 _certificateCheck.value = CertificateCheckResult.Trusted
@@ -133,12 +135,16 @@ class AccountDetailViewModel @Inject constructor(
         }
     }
 
+    /** Collection URLs of the account: their hosts may differ from the server host. */
+    private fun davUrls(): List<String> =
+        _calendars.value.map { it.calendarUrl } + _addressBooks.value.map { it.url } + _taskLists.value.map { it.url }
+
     fun trustServerCertificate() {
         val prompt = _certificatePrompt.value ?: return
         val account = _account.value ?: return
         _certificatePrompt.value = null
         val pending = pendingFilesInput
-        val updated = when (prompt.trustFor(account.serverUrl, account.filesUrl, pending?.second)) {
+        val updated = when (prompt.trustFor(account.serverUrl, account.filesUrl, pending?.second, davUrls())) {
             com.davy.ui.components.TrustTarget.NONE -> {
                 _certificateCheck.value = CertificateCheckResult.OtherHost(prompt.host)
                 return
@@ -151,6 +157,10 @@ class AccountDetailViewModel @Inject constructor(
             }
             com.davy.ui.components.TrustTarget.SERVER -> account.copy(certificateFingerprint = prompt.fingerprint)
             com.davy.ui.components.TrustTarget.FILES -> account.copy(filesCertificateFingerprint = prompt.fingerprint)
+            com.davy.ui.components.TrustTarget.DAV_HOST -> {
+                val pins = HostPins.with(account.extraCertificatePins, prompt.host, prompt.fingerprint)
+                account.copy(extraCertificatePins = pins)
+            }
         }
         viewModelScope.launch(Dispatchers.IO) {
             accountRepository.update(updated)
@@ -172,7 +182,12 @@ class AccountDetailViewModel @Inject constructor(
     fun removeCertificatePin() {
         val account = _account.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val updated = account.copy(certificateFingerprint = null, filesCertificateFingerprint = null)
+            val updated =
+                account.copy(
+                    certificateFingerprint = null,
+                    filesCertificateFingerprint = null,
+                    extraCertificatePins = null,
+                )
             accountRepository.update(updated)
             _account.value = updated
         }

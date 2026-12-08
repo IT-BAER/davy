@@ -355,6 +355,7 @@ class FileRepository(
         } catch (e: PreconditionFailedException) {
             // A resend of an upload that went through before the process died: nothing to keep apart.
             serverHolds(account, path, source)?.let { held ->
+                ensureServer(account)
                 if (ifMatch != null && held.etag != null) rememberOwnUpload(accountId, key, ifMatch, expectedEtag, held.etag, epoch)
                 afterUpload(accountId, path, held.etag, source.length())
                 return UploadResult(path, held.etag, conflict = false)
@@ -386,7 +387,12 @@ class FileRepository(
             } else {
                 client.put(url, account.auth, source.asRequestBody(mimeFor(path).toMediaType()), ifMatch, createOnly)
             }
-        }
+        }.also { ensureServer(account) }
+    }
+
+    /** The files URL changed during the request: the result belongs to the old server, so the caller sends again. */
+    private suspend fun ensureServer(account: FilesAccount) {
+        if (account(account.id).filesUrl != account.filesUrl) throw IOException("Files URL changed during the upload")
     }
 
     /** Our upload replaced [ifMatch] (and [expectedEtag]) with [newEtag]. */

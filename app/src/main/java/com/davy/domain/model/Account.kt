@@ -41,7 +41,9 @@ data class Account(
     val filesEnabled: Boolean = false,
     val filesUrl: String? = null,
     val filesPinsWifiOnly: Boolean = false,
-    val filesCertificateFingerprint: String? = null
+    val filesCertificateFingerprint: String? = null,
+    /** Pins of DAV hosts besides the server and files host, see [HostPins]. */
+    val extraCertificatePins: String? = null
 ) {
     /**
      * Get display name or fallback to username
@@ -55,19 +57,43 @@ data class Account(
 
     /**
      * Files turned on with [url] as root. [accepted] is a certificate trusted for the files host while
-     * the URL was checked: on the server host it becomes the account pin, elsewhere the files pin.
+     * the URL was checked: the account pin when the server host has none, else the files pin.
      */
     fun withFilesUrl(url: String, accepted: String?): Account {
         val filesHost = hostOf(url)
-        if (filesHost != null && filesHost == hostOf(serverUrl)) {
-            return copy(filesEnabled = true, filesUrl = url, certificateFingerprint = certificateFingerprint ?: accepted, filesCertificateFingerprint = null)
-        }
         val kept = filesCertificateFingerprint.takeIf { filesHost != null && filesHost == hostOf(filesUrl) }
+        if (filesHost != null && filesHost == hostOf(serverUrl)) {
+            val serverPin = certificateFingerprint ?: accepted
+            return copy(
+                filesEnabled = true,
+                filesUrl = url,
+                certificateFingerprint = serverPin,
+                filesCertificateFingerprint = (accepted ?: kept).takeIf { it != serverPin },
+            )
+        }
         return copy(filesEnabled = true, filesUrl = url, filesCertificateFingerprint = accepted ?: kept)
     }
 
     // Same parser as the pin lookup: java.net.URI has no host for underscore or non-ASCII names.
     private fun hostOf(url: String?): String? = url?.toHttpUrlOrNull()?.host
+}
+
+/** Certificate pins of further hosts, stored as one "host fingerprint" line per host. */
+object HostPins {
+    fun parse(text: String?): Map<String, String> =
+        text
+            .orEmpty()
+            .lineSequence()
+            .map { it.trim().split(' ') }
+            .filter { it.size == 2 && it[0].isNotEmpty() && it[1].isNotEmpty() }
+            .associate { it[0].lowercase() to it[1] }
+
+    /** [text] with [host] pinned to [fingerprint]. */
+    fun with(text: String?, host: String, fingerprint: String): String =
+        format(parse(text) + (host.lowercase() to fingerprint))!!
+
+    fun format(pins: Map<String, String>): String? =
+        pins.entries.joinToString("\n") { "${it.key} ${it.value}" }.takeIf { it.isNotEmpty() }
 }
 
 /**

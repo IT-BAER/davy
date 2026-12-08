@@ -72,6 +72,7 @@ import com.davy.domain.model.Account
 import com.davy.domain.model.AddressBook
 import com.davy.domain.model.AuthType
 import com.davy.domain.model.Calendar
+import com.davy.domain.model.HostPins
 import com.davy.domain.model.TaskList
 import com.davy.domain.model.WebCalSubscription
 import com.davy.domain.validator.ServerUrlValidator
@@ -1871,7 +1872,19 @@ class AddAccountViewModel @Inject constructor(
                     .any { it.contains("/remote.php/") || it.endsWith("/remote.php") }
                 val filesUrl = if (isNextcloud) discoverNextcloudFiles(normalizedUrl, state.username, state.password) else null
 
-                // Step 3: Create account
+                // Step 3: Create account. Endpoints on other hosts keep the certificates trusted for them.
+                val serverPin = certificatePins.consumeAccepted(normalizedUrl)
+                val filesPin = filesUrl?.let { certificatePins.consumeAcceptedOtherHost(it, normalizedUrl) }
+                val hostPins =
+                    certificatePins.consumeAcceptedHosts(
+                        listOf(
+                            authResult.calDavEndpoint,
+                            authResult.cardDavEndpoint,
+                            authResult.calDavPrincipal?.calendarHomeSet,
+                            authResult.cardDavPrincipal?.addressbookHomeSet,
+                        ),
+                        except = listOf(normalizedUrl, filesUrl),
+                    )
                 val account = Account(
                     id = 0, // Will be auto-generated
                     accountName = state.accountName,
@@ -1885,9 +1898,11 @@ class AddAccountViewModel @Inject constructor(
                     createdAt = System.currentTimeMillis(),
                     lastAuthenticatedAt = System.currentTimeMillis(),
                     authType = AuthType.BASIC,
-                    certificateFingerprint = certificatePins.consumeAccepted(normalizedUrl),
+                    certificateFingerprint = serverPin,
                     filesEnabled = filesUrl != null,
-                    filesUrl = filesUrl
+                    filesUrl = filesUrl,
+                    filesCertificateFingerprint = filesPin,
+                    extraCertificatePins = HostPins.format(hostPins)
                 )
                 
                 val accountId = accountRepository.insert(account)
@@ -2300,7 +2315,10 @@ class AddAccountViewModel @Inject constructor(
                     authType = AuthType.BASIC,
                     certificateFingerprint = certificatePins.consumeAccepted(serverUrl),
                     filesEnabled = true,
-                    filesUrl = filesUrl.toString()
+                    filesUrl = filesUrl.toString(),
+                    // A redirect to another host: that host keeps the certificate trusted for it.
+                    filesCertificateFingerprint =
+                        certificatePins.consumeAcceptedOtherHost(filesUrl.toString(), serverUrl),
                 )
                 val accountId = accountRepository.insert(account)
                 withContext(Dispatchers.IO) { credentialStore.storePassword(accountId, state.password) }

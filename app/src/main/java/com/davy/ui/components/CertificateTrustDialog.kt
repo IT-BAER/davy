@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.davy.R
 import com.davy.data.remote.tls.UntrustedCertificateException
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.text.DateFormat
 
@@ -28,6 +29,9 @@ enum class TrustTarget {
     FILES,
     /** Memory only, until the files URL being validated on this host is saved with it. */
     PENDING_FILES_URL,
+
+    /** The pin of a host the account's calendars or address books are on. */
+    DAV_HOST,
     /** Not trusted: no host of the account, for example a redirect target. */
     NONE
 }
@@ -39,19 +43,30 @@ data class CertificatePrompt(
     val previousFingerprint: String?,
     val subject: String,
     val issuer: String,
-    val validUntil: String
+    val validUntil: String,
+    /** -1 when the TLS layer did not know it. */
+    val port: Int = -1
 ) {
-    /** True when [host] is the host of one of [urls]; an account pin covers only its own hosts. */
-    fun isForHostOf(urls: List<String?>): Boolean =
-        host.isNotEmpty() && urls.any { it?.toHttpUrlOrNull()?.host.equals(host, ignoreCase = true) }
+    /** True when [host] and [port] (if known) are those of one of [urls]; an account pin covers only its own hosts. */
+    fun isForHostOf(urls: List<String?>): Boolean = host.isNotEmpty() && urls.any { matches(it?.toHttpUrlOrNull()) }
 
-    /** The account's own hosts win; a files URL the user typed comes next, any other host gets nothing. */
-    fun trustFor(serverUrl: String?, filesUrl: String?, pendingFilesUrl: String?): TrustTarget = when {
-        isForHostOf(listOf(serverUrl)) -> TrustTarget.SERVER
-        isForHostOf(listOf(filesUrl)) -> TrustTarget.FILES
-        isForHostOf(listOf(pendingFilesUrl)) -> TrustTarget.PENDING_FILES_URL
-        else -> TrustTarget.NONE
-    }
+    private fun matches(url: HttpUrl?): Boolean =
+        url != null && url.host.equals(host, ignoreCase = true) && (port < 0 || url.port == port)
+
+    /** Own hosts first, then a typed files URL, then the collection hosts ([davUrls]); any other host gets nothing. */
+    fun trustFor(
+        serverUrl: String?,
+        filesUrl: String?,
+        pendingFilesUrl: String?,
+        davUrls: List<String?> = emptyList(),
+    ): TrustTarget =
+        when {
+            isForHostOf(listOf(serverUrl)) -> TrustTarget.SERVER
+            isForHostOf(listOf(filesUrl)) -> TrustTarget.FILES
+            isForHostOf(listOf(pendingFilesUrl)) -> TrustTarget.PENDING_FILES_URL
+            isForHostOf(davUrls) -> TrustTarget.DAV_HOST
+            else -> TrustTarget.NONE
+        }
 
     companion object {
         fun from(e: UntrustedCertificateException) = CertificatePrompt(
@@ -60,7 +75,8 @@ data class CertificatePrompt(
             previousFingerprint = e.previousFingerprint,
             subject = e.certificate.subjectX500Principal.name,
             issuer = e.certificate.issuerX500Principal.name,
-            validUntil = DateFormat.getDateInstance(DateFormat.MEDIUM).format(e.certificate.notAfter)
+            validUntil = DateFormat.getDateInstance(DateFormat.MEDIUM).format(e.certificate.notAfter),
+            port = e.port
         )
     }
 }

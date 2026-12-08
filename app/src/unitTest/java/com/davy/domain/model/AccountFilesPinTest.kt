@@ -52,6 +52,35 @@ class AccountFilesPinTest {
         val sameHost = account(serverPin = "S").copy(serverUrl = "https://nas_box.lan/dav")
             .withFilesUrl("https://nas_box.lan/webdav/", accepted = "A")
         assertThat(sameHost.certificateFingerprint).isEqualTo("S")
-        assertThat(sameHost.filesCertificateFingerprint).isNull()
+        assertThat(sameHost.filesCertificateFingerprint).isEqualTo("A")
+    }
+
+    @Test
+    fun `RV5-M2 a files URL on another port of the server host keeps the certificate accepted for it`() {
+        val updated = account(serverPin = "S").withFilesUrl("https://nas.lan:8095/", accepted = "F")
+
+        assertThat(updated.certificateFingerprint).isEqualTo("S")
+        assertThat(updated.filesCertificateFingerprint).isEqualTo("F")
+        // The accepted certificate is the server's own: one pin is enough.
+        assertThat(account(serverPin = "S").withFilesUrl("https://nas.lan/webdav/", accepted = "S").filesCertificateFingerprint).isNull()
+    }
+
+    @Test
+    fun `RV6-I1 saving the files URL again on another port of the server host keeps its pin`() {
+        val pinned = account(serverPin = "S", filesUrl = "https://nas.lan:8095/a/", filesPin = "F")
+
+        assertThat(pinned.withFilesUrl("https://nas.lan:8095/b/", accepted = null).filesCertificateFingerprint).isEqualTo("F")
+        assertThat(pinned.withFilesUrl("https://nas.lan:8095/b/", accepted = null).certificateFingerprint).isEqualTo("S")
+    }
+
+    @Test
+    fun `RV5-H1 host pins are stored one line per host and replaced per host`() {
+        val one = HostPins.with(null, "B.lan", "B1")
+        val two = HostPins.with(one, "c.lan", "C1")
+        val replaced = HostPins.with(two, "b.lan", "B2")
+
+        assertThat(HostPins.parse(replaced)).containsExactly("b.lan", "B2", "c.lan", "C1")
+        assertThat(HostPins.parse("broken\n\nd.lan D")).containsExactly("d.lan", "D")
+        assertThat(HostPins.parse(null)).isEmpty()
     }
 }

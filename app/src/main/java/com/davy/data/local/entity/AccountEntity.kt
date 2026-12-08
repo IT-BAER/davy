@@ -82,7 +82,10 @@ data class AccountEntity(
 
     /** Pinned self-signed certificate of the files host, when that is not the server host. */
     @ColumnInfo(name = "files_certificate_fingerprint")
-    val filesCertificateFingerprint: String? = null
+    val filesCertificateFingerprint: String? = null,
+    /** Pinned certificates of further DAV hosts, one "host fingerprint" line each (HostPins). */
+    @ColumnInfo(name = "extra_certificate_pins")
+    val extraCertificatePins: String? = null
 )
 
 /**

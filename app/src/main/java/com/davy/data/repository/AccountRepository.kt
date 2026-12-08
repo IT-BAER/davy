@@ -156,7 +156,8 @@ class AccountRepository @Inject constructor(
             filesEnabled = filesEnabled,
             filesUrl = filesUrl,
             filesPinsWifiOnly = filesPinsWifiOnly,
-            filesCertificateFingerprint = filesCertificateFingerprint
+            filesCertificateFingerprint = filesCertificateFingerprint,
+            extraCertificatePins = extraCertificatePins
         )
     }
 
@@ -182,7 +183,8 @@ class AccountRepository @Inject constructor(
             filesEnabled = filesEnabled,
             filesUrl = filesUrl,
             filesPinsWifiOnly = filesPinsWifiOnly,
-            filesCertificateFingerprint = filesCertificateFingerprint
+            filesCertificateFingerprint = filesCertificateFingerprint,
+            extraCertificatePins = extraCertificatePins
         )
     }
 }

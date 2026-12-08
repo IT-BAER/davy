@@ -788,6 +788,7 @@
     <string name="certificate_pinned">Self-signed certificate trusted
 SHA-256 %1$s</string>
     <string name="certificate_files_pinned">Files host: self-signed certificate trusted\nSHA-256 %1$s</string>
+    <string name="certificate_host_pinned">%1$s: self-signed certificate trusted\nSHA-256 %2$s</string>
     <string name="certificate_system">Trusted by the system</string>
     <string name="certificate_check">Check server certificate</string>
     <string name="certificate_check_ok">The server certificate is trusted.</string>

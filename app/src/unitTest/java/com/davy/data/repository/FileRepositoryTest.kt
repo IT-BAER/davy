@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.IOException
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -822,6 +823,39 @@ class FileRepositoryTest {
         server.takeRequest()
         assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"base\"")
     }
+
+    @Test
+    fun `RV5-M1 an upload that ends after the files url changed is sent again to the new url`() =
+        runTest {
+            var account = FilesAccount(1, "Test", server.url("/dav/"), DavAuth("alice", "secret"))
+            val source =
+                object : FilesAccountSource {
+                    override suspend fun get(accountId: Long) = account.takeIf { accountId == 1L }
+
+                    override suspend fun all() = listOf(account)
+                }
+            val dirs = FileCacheDirs(File(tmp, "cache"), File(tmp, "pins"), File(tmp, "uploads"))
+            val repo = FileRepository(dao, source, WebDavFileClient(OkHttpClient()), dirs, clock, 10L * 1024 * 1024, chunkSize = 10, uploadWaiting = { _, _ -> true })
+            val edit = File(tmp, "uploads-edit").apply { writeText("v1") }
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        // The user saves a new files URL while the PUT to the old one runs.
+                        account = account.copy(filesUrl = server.url("/new/"))
+                        kotlinx.coroutines.runBlocking { repo.forgetServer(1) }
+                        return MockResponse().setResponseCode(204).setHeader("ETag", "\"old1\"")
+                    }
+                }
+
+            assertThrows<IOException> { repo.upload(1, "s.txt", edit, expectedEtag = null) }
+
+            assertThat(dao.getEntry(1, "s.txt")).isNull()
+            server.dispatcher = okhttp3.mockwebserver.QueueDispatcher()
+            server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"new1\""))
+            assertThat(repo.upload(1, "s.txt", edit, expectedEtag = null).etag).isEqualTo("\"new1\"")
+            server.takeRequest()
+            assertThat(server.takeRequest().path).isEqualTo("/new/s.txt")
+        }
 
     @Test
     fun `a pinned file removed on the server loses its pin and copy`() = runTest {

@@ -49,4 +49,15 @@ class AccountPinsTest {
         assertThat(a.pinsForHost("files.lan")).containsExactly("S")
         assertThat(account("https://nas.lan", "https://files.lan/", null, null).pinsForHost("files.lan")).isEmpty()
     }
+
+    @Test
+    fun `RV5-H1 a DAV host besides the server and files host keeps its own pin and is served`() {
+        val a = account("https://a.lan", null, "S", null).copy(extraCertificatePins = "b.lan B\nc.lan C")
+
+        assertThat(a.pinsForHost("B.lan")).containsExactly("B")
+        assertThat(a.pinsForHost("c.lan")).containsExactly("C")
+        assertThat(a.pinsForHost("a.lan")).containsExactly("S")
+        assertThat(a.serves("b.lan", 8443)).isTrue()
+        assertThat(a.serves("d.lan", -1)).isFalse()
+    }
 }
