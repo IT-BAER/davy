@@ -1,5 +1,6 @@
 package com.davy.data.remote.webdav
 
+import com.davy.data.remote.tls.PinScope
 import okhttp3.Credentials
 import okhttp3.FormBody
 import okhttp3.HttpUrl
@@ -24,7 +25,12 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import javax.xml.parsers.DocumentBuilderFactory
 
-data class DavAuth(val username: String, val password: String)
+/** [pinScope]: the account whose certificate pins the requests may use, see [PinScope]. */
+data class DavAuth(
+    val username: String,
+    val password: String,
+    val pinScope: PinScope? = null,
+)
 
 /** One PROPFIND or SEARCH result. [url] is absolute; folders end with a slash. */
 data class DavResource(
@@ -241,7 +247,11 @@ class WebDavFileClient(private val httpClient: OkHttpClient, private val transfe
     }
 
     internal fun request(url: HttpUrl, auth: DavAuth): Request.Builder =
-        Request.Builder().url(url).header("Authorization", Credentials.basic(auth.username, auth.password, Charsets.UTF_8))
+        Request
+            .Builder()
+            .url(url)
+            .header("Authorization", Credentials.basic(auth.username, auth.password, Charsets.UTF_8))
+            .apply { auth.pinScope?.let { tag(PinScope::class.java, it) } }
 
     private fun transfer(method: String, from: HttpUrl, to: HttpUrl, auth: DavAuth) =
         request(from, auth).method(method, null).header("Destination", to.toString()).header("Overwrite", "F")

@@ -14,7 +14,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Certificate pins accepted by the user, looked up by host.
+ * Certificate pins accepted by the user, looked up by host for one [PinScope].
  *
  * An account pins its server host (certificate_fingerprint), when it differs its files host
  * (files_certificate_fingerprint), and further DAV hosts (extra_certificate_pins). While an account
@@ -29,11 +29,17 @@ class CertificatePins @Inject constructor(
 
     private val accepted = ConcurrentHashMap<String, String>()
 
-    // Blocking DB read: runs only inside a TLS handshake the platform already rejected.
-    override fun pinsForHost(host: String): Set<String> {
+    // Blocking DB read: runs only for a certificate the platform rejected or a pinned connection.
+    override fun pinsForHost(host: String, scope: PinScope): Set<String> {
         val h = host.lowercase()
-        val stored = accountDao.getPinnedBlocking().flatMap { it.pinsForHost(h) }
-        return (stored + listOfNotNull(accepted[h])).toSet()
+        val dialog = listOfNotNull(accepted[h]).toSet()
+
+        fun stored(id: Long?) = id?.let { accountDao.getByIdBlocking(it) }?.pinsForHost(h).orEmpty()
+        return when (scope) {
+            PinScope.Setup -> dialog
+            is PinScope.Adding -> dialog + stored(scope.accountId)
+            is PinScope.Account -> stored(scope.id) + if (scope.withAccepted) dialog else emptySet()
+        }
     }
 
     /** Accepts [fingerprint] for [host] for requests made before an account stores it. */
@@ -66,14 +72,15 @@ class CertificatePins @Inject constructor(
         try {
             chain.proceed(chain.request())
         } catch (e: IOException) {
-            e.findUntrustedCertificate()?.let { notifyAccounts(it) }
+            e.findUntrustedCertificate()?.let { notifyAccount(it, PinScope.of(chain.request())) }
             throw e
         }
     }
 
-    private fun notifyAccounts(e: UntrustedCertificateException) {
-        if (e.host.isEmpty()) return
-        accountDao.getAllBlocking().filter { it.serves(e.host, e.port) }.forEach { account ->
+    /** Only the account the request belongs to: a setup request has its own dialog. */
+    private fun notifyAccount(e: UntrustedCertificateException, scope: PinScope) {
+        if (e.host.isEmpty() || scope !is PinScope.Account) return
+        accountDao.getByIdBlocking(scope.id)?.takeIf { it.serves(e.host, e.port) }?.let { account ->
             NotificationHelper.showCertificateNotification(
                 context = context,
                 accountId = account.id,

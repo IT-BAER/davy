@@ -7,6 +7,7 @@ import com.davy.data.local.CredentialStore
 import com.davy.data.remote.caldav.CalDAVClient
 import com.davy.data.remote.caldav.CalDAVXMLParser
 import com.davy.data.remote.caldav.ICalendarParser
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.repository.CalendarEventRepository
 import com.davy.data.repository.CalendarRepository
 import com.davy.data.repository.TaskRepository
@@ -54,11 +55,12 @@ class CalDAVSyncService @Inject constructor(
      * Sync all calendars for given account.
      * Returns SyncResult with statistics.
      */
-    suspend fun syncAccount(account: Account): SyncResult {
-        return syncLock.withLock {
-            syncAccountInternal(account)
+    suspend fun syncAccount(account: Account): SyncResult =
+        PinScope.forAccount(account.id) {
+            syncLock.withLock {
+                syncAccountInternal(account)
+            }
         }
-    }
     
     /**
      * Sync a specific calendar.
@@ -66,7 +68,10 @@ class CalDAVSyncService @Inject constructor(
      * 
      * @param pushOnly If true, only uploads dirty events without downloading from server (optimized for local changes)
      */
-    suspend fun syncCalendar(account: Account, calendar: Calendar, pushOnly: Boolean = false): SyncResult {
+    suspend fun syncCalendar(account: Account, calendar: Calendar, pushOnly: Boolean = false): SyncResult =
+        PinScope.forAccount(account.id) { syncCalendarScoped(account, calendar, pushOnly) }
+
+    private suspend fun syncCalendarScoped(account: Account, calendar: Calendar, pushOnly: Boolean): SyncResult {
         return syncLock.withLock {
             Timber.d("========================================")
             if (pushOnly) {

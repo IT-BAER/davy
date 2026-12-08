@@ -1,5 +1,6 @@
 package com.davy.ui.screens
 
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.remote.tls.findUntrustedCertificate
 import com.davy.ui.components.CertificatePrompt
 import com.davy.ui.components.CertificateTrustDialog
@@ -61,6 +62,7 @@ import com.davy.data.remote.oauth.LoginFlowInitiation
 import com.davy.data.remote.webdav.DavAuth
 import com.davy.data.remote.webdav.FilesDiscovery
 import com.davy.data.remote.webdav.FilesUrlException
+import kotlinx.coroutines.plus
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.davy.data.repository.AccountRepository
 import com.davy.data.repository.AddressBookRepository
@@ -1670,6 +1672,10 @@ class AddAccountViewModel @Inject constructor(
     @ApplicationContext private val appContext: Context
 ) : ViewModel() {
     
+    /** Requests of this screen use the certificates accepted in it, then those of the account it stored. */
+    private val adding = PinScope.Adding()
+    private val setupScope = viewModelScope + PinScope.context(adding)
+
     private val _uiState = MutableStateFlow(AddAccountUiState())
     val uiState: StateFlow<AddAccountUiState> = _uiState.asStateFlow()
     
@@ -1754,7 +1760,7 @@ class AddAccountViewModel @Inject constructor(
         }
         val fullUrl = HTTPS_PREFIX + state.serverUrl
         
-        viewModelScope.launch {
+        setupScope.launch {
             _uiState.value = _uiState.value.copy(
                 isTestingCredentials = true,
                 credentialTestResult = null,
@@ -1838,7 +1844,7 @@ class AddAccountViewModel @Inject constructor(
         val normalizedUrl = urlValidation.getUrlOrNull()!!
         
         // Start authentication and discovery
-        viewModelScope.launch {
+        setupScope.launch {
             _uiState.value = _uiState.value.copy(
                 isLoading = true,
                 errorMessage = null,
@@ -1906,6 +1912,7 @@ class AddAccountViewModel @Inject constructor(
                 )
                 
                 val accountId = accountRepository.insert(account)
+                adding.accountId = accountId
                 
                 // Store password in secure credential store
                 credentialStore.storePassword(accountId, state.password)
@@ -2285,7 +2292,7 @@ class AddAccountViewModel @Inject constructor(
         }
         val serverUrl = url.toString().trimEnd('/')
 
-        viewModelScope.launch {
+        setupScope.launch {
             _uiState.value = _uiState.value.copy(isLoading = true, errorMessage = null)
             try {
                 val existing = accountRepository.findByServerAndUsername(serverUrl, state.username)
@@ -2321,6 +2328,7 @@ class AddAccountViewModel @Inject constructor(
                         certificatePins.consumeAcceptedOtherHost(filesUrl.toString(), serverUrl),
                 )
                 val accountId = accountRepository.insert(account)
+                adding.accountId = accountId
                 withContext(Dispatchers.IO) { credentialStore.storePassword(accountId, state.password) }
                 androidAccountManager.createOrUpdateAccount(account.accountName, state.password)
                 _uiState.value = _uiState.value.copy(isLoading = false, accountCreated = true)
@@ -2397,7 +2405,7 @@ class AddAccountViewModel @Inject constructor(
      * Bypasses server authentication and creates account with demo calendars/contacts.
      */
     private fun createDemoAccount(state: AddAccountUiState) {
-        viewModelScope.launch {
+        setupScope.launch {
             _uiState.value = _uiState.value.copy(
                 isLoading = true,
                 errorMessage = null
@@ -2425,6 +2433,7 @@ class AddAccountViewModel @Inject constructor(
                 )
                 
                 val accountId = accountRepository.insert(account)
+                adding.accountId = accountId
                 Timber.d("Created demo account with ID: %d", accountId)
                 
                 // Store demo password
@@ -2617,7 +2626,7 @@ class AddAccountViewModel @Inject constructor(
      * Initiates the login flow and returns the login URL to open in browser.
      */
     fun onNextcloudLoginClicked() {
-        viewModelScope.launch {
+        setupScope.launch {
             _uiState.value = _uiState.value.copy(
                 isLoading = true,
                 errorMessage = null
@@ -2663,7 +2672,7 @@ class AddAccountViewModel @Inject constructor(
         // Cancel any existing polling job
         pollingJob?.cancel()
         
-        pollingJob = viewModelScope.launch {
+        pollingJob = setupScope.launch {
             _uiState.value = _uiState.value.copy(
                 isLoading = true,
                 errorMessage = null
@@ -2687,7 +2696,7 @@ class AddAccountViewModel @Inject constructor(
                 )
 
                 // Decouple account creation from the polling job so cancelNextcloudLogin() won't cancel it
-                viewModelScope.launch {
+                setupScope.launch {
                     try {
                         createNextcloudAccount(
                             serverUrl = credentials.serverUrl,
@@ -2743,7 +2752,7 @@ class AddAccountViewModel @Inject constructor(
      * Handle iCloud login - pre-configure with iCloud servers.
      */
     fun onICloudLoginClicked() {
-        viewModelScope.launch {
+        setupScope.launch {
             _uiState.value = _uiState.value.copy(
                 isLoading = true,
                 errorMessage = null,
@@ -2800,7 +2809,7 @@ class AddAccountViewModel @Inject constructor(
      * Handle Fastmail login - pre-configure with Fastmail servers.
      */
     fun onFastmailLoginClicked() {
-        viewModelScope.launch {
+        setupScope.launch {
             _uiState.value = _uiState.value.copy(
                 isLoading = true,
                 errorMessage = null,
@@ -2915,6 +2924,7 @@ class AddAccountViewModel @Inject constructor(
             )
             
             val accountId = accountRepository.insert(account)
+            adding.accountId = accountId
             credentialStore.storePassword(accountId, password)
             
             // Create Android account
@@ -3188,6 +3198,7 @@ class AddAccountViewModel @Inject constructor(
             )
             
             val accountId = accountRepository.insert(account)
+            adding.accountId = accountId
             credentialStore.storePassword(accountId, password)
             
             // Create Android account
@@ -3470,6 +3481,7 @@ class AddAccountViewModel @Inject constructor(
             )
             
             val accountId = accountRepository.insert(account)
+            adding.accountId = accountId
             // Store sensitive data off the main thread to satisfy StrictMode in debug builds
             withContext(Dispatchers.IO) {
                 credentialStore.storePassword(accountId, appPassword)

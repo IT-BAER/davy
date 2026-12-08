@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.davy.data.local.CredentialStore
 import com.davy.data.remote.caldav.CalDAVClient
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.repository.AccountRepository
 import com.davy.data.repository.CalendarRepository
 import com.davy.domain.model.Calendar
@@ -212,11 +213,13 @@ class CalendarDetailsViewModel @Inject constructor(
                     // Delete from server (CalDAV) for non-demo accounts
                     if (!isDemoAccount && calendar.calendarUrl.isNotBlank() && password != null) {
                         Timber.d("Deleting calendar on server: ${calendar.calendarUrl}")
-                        val response = caldavClient.deleteCalendar(
-                            calendarUrl = calendar.calendarUrl,
-                            username = account.username,
-                            password = password
-                        )
+                        val response = PinScope.forAccount(account.id) {
+                            caldavClient.deleteCalendar(
+                                calendarUrl = calendar.calendarUrl,
+                                username = account.username,
+                                password = password
+                            )
+                        }
                         if (!response.isSuccessful) {
                             Timber.e("Failed to delete calendar on server: ${response.statusCode} - ${response.error}")
                             // Continue with local deletion even if server deletion failed (404/410 acceptable)

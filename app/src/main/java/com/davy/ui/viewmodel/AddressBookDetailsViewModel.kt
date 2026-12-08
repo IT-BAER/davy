@@ -2,6 +2,7 @@ package com.davy.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.repository.AddressBookRepository
 import com.davy.data.repository.AccountRepository
 import com.davy.data.local.CredentialStore
@@ -132,11 +133,13 @@ class AddressBookDetailsViewModel @Inject constructor(
                 if (account != null && !isDemoAccount && addressBook.url.isNotBlank() && password != null) {
                     Timber.d("Deleting address book from server: ${addressBook.url}")
                     
-                    val response = carddavClient.deleteAddressBook(
-                        addressBookUrl = addressBook.url,
-                        username = account.username,
-                        password = password
-                    )
+                    val response = PinScope.forAccount(account.id) {
+                        carddavClient.deleteAddressBook(
+                            addressBookUrl = addressBook.url,
+                            username = account.username,
+                            password = password
+                        )
+                    }
                     
                     if (!response.isSuccessful) {
                         Timber.w("Failed to delete address book on server: ${response.statusCode} - ${response.error}")

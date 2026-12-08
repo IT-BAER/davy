@@ -8,6 +8,7 @@ import android.net.Uri
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
 import com.davy.data.remote.caldav.ICalendarParser
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.repository.AccountRepository
 import com.davy.data.repository.WebCalSubscriptionRepository
 import com.davy.sync.account.AndroidAccountManager
@@ -47,6 +48,10 @@ class WebCalSyncService @Inject constructor(
         private val ACCOUNT_TYPE: String = AndroidAccountManager.ACCOUNT_TYPE
         private const val CALENDAR_NAME_PREFIX = "webcal:"
     }
+
+    /** IO with the certificate pins of the subscription's account. */
+    private fun io(subscription: WebCalSubscription) =
+        Dispatchers.IO + PinScope.context(PinScope.Account(subscription.accountId))
     
     /**
      * Sync a single WebCal subscription.
@@ -54,7 +59,7 @@ class WebCalSyncService @Inject constructor(
      * @param subscription The subscription to sync
      * @return Result with sync status
      */
-    suspend fun syncSubscription(subscription: WebCalSubscription): WebCalSyncResult = withContext(Dispatchers.IO) {
+    suspend fun syncSubscription(subscription: WebCalSubscription): WebCalSyncResult = withContext(io(subscription)) {
         Timber.d("Starting WebCal sync for: ${subscription.displayName} (${subscription.subscriptionUrl})")
         
         try {

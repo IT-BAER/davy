@@ -1,9 +1,12 @@
 package com.davy.ui.viewmodels
 
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.remote.tls.findUntrustedCertificate
 import com.davy.data.remote.webdav.DavAuth
 import com.davy.data.remote.webdav.FilesDiscovery
 import com.davy.data.remote.webdav.FilesUrlException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.plus
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -115,7 +118,7 @@ class AccountDetailViewModel @Inject constructor(
     /** Connects to the account's hosts; a rejected certificate opens the trust dialog. */
     fun checkServerCertificate() {
         val account = _account.value ?: return
-        viewModelScope.launch(Dispatchers.IO) {
+        accountScope.launch(Dispatchers.IO) {
             try {
                 val urls = listOfNotNull(account.serverUrl, account.filesUrl) + davUrls()
                 urls.distinctBy { it.toHttpUrlOrNull()?.let { u -> u.host to u.port } }.forEach { url ->
@@ -162,7 +165,7 @@ class AccountDetailViewModel @Inject constructor(
                 account.copy(extraCertificatePins = pins)
             }
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        accountScope.launch(Dispatchers.IO) {
             accountRepository.update(updated)
             _account.value = updated
             syncManager.syncNow(account.id)
@@ -181,7 +184,7 @@ class AccountDetailViewModel @Inject constructor(
 
     fun removeCertificatePin() {
         val account = _account.value ?: return
-        viewModelScope.launch(Dispatchers.IO) {
+        accountScope.launch(Dispatchers.IO) {
             val updated =
                 account.copy(
                     certificateFingerprint = null,
@@ -205,10 +208,10 @@ class AccountDetailViewModel @Inject constructor(
         val account = _account.value ?: return
         if (!enabled || account.filesUrl != null) {
             _filesSetup.value = FilesSetupState.Idle
-            viewModelScope.launch(Dispatchers.IO) { saveAccount(account.copy(filesEnabled = enabled)) }
+            accountScope.launch(Dispatchers.IO) { saveAccount(account.copy(filesEnabled = enabled)) }
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        accountScope.launch(Dispatchers.IO) {
             _filesSetup.value = FilesSetupState.Checking
             val password = credentialStore.getPassword(account.id)
             if (password == null) {
@@ -216,7 +219,8 @@ class AccountDetailViewModel @Inject constructor(
                 return@launch
             }
             try {
-                val url = filesDiscovery.discoverNextcloud(account.serverUrl, DavAuth(account.username, password))
+                val auth = DavAuth(account.username, password, PinScope.Account(account.id))
+                val url = filesDiscovery.discoverNextcloud(account.serverUrl, auth)
                 if (url != null) {
                     saveAccount(account.withFilesUrl(url.toString(), accepted = null))
                     _filesSetup.value = FilesSetupState.Idle
@@ -243,12 +247,14 @@ class AccountDetailViewModel @Inject constructor(
             return
         }
         pendingFilesInput = input to url.toString()
-        viewModelScope.launch(Dispatchers.IO) {
+        accountScope.launch(Dispatchers.IO) {
             _filesSetup.value = FilesSetupState.Checking
             try {
                 val password = credentialStore.getPassword(account.id)
                     ?: throw FilesUrlException(FilesUrlException.Reason.UNAUTHORIZED)
-                val filesUrl = filesDiscovery.validate(url, DavAuth(account.username, password))
+                // The certificate accepted in this dialog counts until the URL is stored with it.
+                val auth = DavAuth(account.username, password, PinScope.Account(account.id, withAccepted = true))
+                val filesUrl = filesDiscovery.validate(url, auth)
                 pendingFilesInput = null
                 val current = _account.value ?: account
                 saveAccount(current.withFilesUrl(filesUrl.toString(), certificatePins.consumeAccepted(filesUrl.toString())))
@@ -366,6 +372,10 @@ class AccountDetailViewModel @Inject constructor(
     )
 
     private var currentAccountId: Long? = null
+
+    /** Coroutines of this screen: their requests use only the certificate pins of its account. */
+    private val accountScope: CoroutineScope
+        get() = viewModelScope + PinScope.context(currentAccountId?.let { PinScope.Account(it) } ?: PinScope.Setup)
     
     private fun isDemoAccountActive(): Boolean = _account.value?.isDemoAccount() == true
 
@@ -380,7 +390,7 @@ class AccountDetailViewModel @Inject constructor(
         currentAccountId = accountId
 
         // Observe account by ID so UI updates immediately on changes (e.g., rename from another screen)
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 accountRepository.getByIdFlow(accountId).collect { acc ->
                     _account.value = acc
@@ -388,7 +398,7 @@ class AccountDetailViewModel @Inject constructor(
             }
         }
 
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 // Load calendars - Flow collection on IO thread
                 calendarRepository.getByAccountIdFlow(accountId).collect { cals ->
@@ -401,7 +411,7 @@ class AccountDetailViewModel @Inject constructor(
             }
         }
 
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 // Load address books - Flow collection on IO thread
                 addressBookRepository.getByAccountIdFlow(accountId).collect { books ->
@@ -414,7 +424,7 @@ class AccountDetailViewModel @Inject constructor(
             }
         }
         
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 // Load task lists - Flow collection on IO thread
                 taskListRepository.getByAccountId(accountId).collect { taskLists ->
@@ -423,7 +433,7 @@ class AccountDetailViewModel @Inject constructor(
             }
         }
         
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 // Load WebCal subscriptions - Flow collection on IO thread
                 webCalSubscriptionRepository.getByAccountIdFlow(accountId).collect { subscriptions ->
@@ -436,7 +446,7 @@ class AccountDetailViewModel @Inject constructor(
             }
         }
         
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 // Observe sync state for this account - Flow collection on IO thread
                 syncManager.observeSyncState(accountId).collect { syncing ->
@@ -447,7 +457,7 @@ class AccountDetailViewModel @Inject constructor(
     }
 
     fun updateAccount(account: Account, newPassword: String? = null) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 accountRepository.update(account)
                 
@@ -460,7 +470,7 @@ class AccountDetailViewModel @Inject constructor(
     }
     
     fun onTestCredentialsClicked(serverUrl: String, username: String, password: String) {
-        viewModelScope.launch {
+        accountScope.launch {
             _isTestingCredentials.value = true
             _credentialTestResult.value = null
             
@@ -482,7 +492,7 @@ class AccountDetailViewModel @Inject constructor(
         val account = _account.value ?: return
         if (account.authType != com.davy.domain.model.AuthType.APP_PASSWORD) return
 
-        viewModelScope.launch {
+        accountScope.launch {
             _isReAuthenticating.value = true
             _reAuthLoginUrl.value = null
             _errorMessage.value = null
@@ -506,7 +516,7 @@ class AccountDetailViewModel @Inject constructor(
         reAuthPollingJob?.cancel()
         val initiation = loginFlowInitiation ?: return
 
-        reAuthPollingJob = viewModelScope.launch {
+        reAuthPollingJob = accountScope.launch {
             try {
                 val credentials = withTimeout(5.minutes) {
                     withContext(Dispatchers.IO) {
@@ -551,7 +561,7 @@ class AccountDetailViewModel @Inject constructor(
     }
     
     fun updateSyncConfiguration(accountId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 // Schedule separate sync jobs for each service type with individual intervals
                 accountSyncConfigurationManager.scheduleServiceSpecificSync(accountId)
@@ -575,7 +585,7 @@ class AccountDetailViewModel @Inject constructor(
             return
         }
         
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 timber.log.Timber.d("Starting Android account rename...")
 
@@ -632,7 +642,7 @@ class AccountDetailViewModel @Inject constructor(
 
     fun deleteAccount() {
         val acc = _account.value ?: return
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 try {
                     timber.log.Timber.d("Starting account deletion for: ${acc.accountName}")
@@ -677,7 +687,7 @@ class AccountDetailViewModel @Inject constructor(
      * Performs server DELETE (if URL exists), removes from provider, and deletes from DB.
      */
     fun deleteCalendars(calendarIds: Collection<Long>) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val account = _account.value ?: return@withContext
                 val isDemoAccount = account.isDemoAccount()
@@ -726,7 +736,7 @@ class AccountDetailViewModel @Inject constructor(
 
     fun createCalendar(name: String, color: Int) {
         val accountId = currentAccountId ?: return
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val account = _account.value ?: return@withContext
                 val isDemoAccount = account.isDemoAccount()
@@ -857,7 +867,7 @@ class AccountDetailViewModel @Inject constructor(
     }
 
     fun deleteCalendar(calendar: Calendar) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val account = _account.value ?: return@withContext
                 val isDemoAccount = account.isDemoAccount()
@@ -913,7 +923,7 @@ class AccountDetailViewModel @Inject constructor(
 
     fun createAddressBook(name: String) {
         val accountId = currentAccountId ?: return
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val account = _account.value ?: return@withContext
                 val isDemoAccount = account.isDemoAccount()
@@ -1074,7 +1084,7 @@ class AccountDetailViewModel @Inject constructor(
      * - Deletes the address book from local database
      */
     fun deleteAddressBook(addressBook: AddressBook) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val account = _account.value ?: return@withContext
                 val isDemoAccount = account.isDemoAccount()
@@ -1127,7 +1137,7 @@ class AccountDetailViewModel @Inject constructor(
      * Delete multiple address books by their IDs (server + provider + DB).
      */
     fun deleteAddressBooks(addressBookIds: Collection<Long>) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val account = _account.value ?: return@withContext
                 val isDemoAccount = account.isDemoAccount()
@@ -1180,7 +1190,7 @@ class AccountDetailViewModel @Inject constructor(
     
     fun addWebCalSubscription(url: String, displayName: String) {
         val accountId = currentAccountId ?: return
-        viewModelScope.launch {
+        accountScope.launch {
             try {
                 // Check if subscription with this URL already exists for this account
                 val existing = webCalSubscriptionRepository.getByUrl(url)
@@ -1214,7 +1224,7 @@ class AccountDetailViewModel @Inject constructor(
         refreshIntervalMinutes: Int
     ) {
         val accountId = currentAccountId ?: return
-        viewModelScope.launch {
+        accountScope.launch {
             try {
                 val subscription = webCalSubscriptionRepository.getById(subscriptionId) ?: return@launch
                 val urlChanged = url != subscription.subscriptionUrl
@@ -1242,7 +1252,7 @@ class AccountDetailViewModel @Inject constructor(
     }
 
     fun deleteWebCalSubscription(subscriptionId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             try {
                 val subscription = webCalSubscriptionRepository.getById(subscriptionId)
                 if (subscription != null) {
@@ -1256,7 +1266,7 @@ class AccountDetailViewModel @Inject constructor(
     }
     
     fun deleteWebCalSubscriptions(subscriptionIds: Collection<Long>) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 subscriptionIds.forEach { id ->
                     try {
@@ -1275,7 +1285,7 @@ class AccountDetailViewModel @Inject constructor(
     
     fun syncWebCalSubscriptions() {
         val accountId = currentAccountId ?: return
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 try {
                     webCalSyncService.syncAccountSubscriptions(accountId, force = true)
@@ -1290,7 +1300,7 @@ class AccountDetailViewModel @Inject constructor(
      * Sync all calendars for the current account.
      */
     fun syncAllCalendars() {
-        viewModelScope.launch {
+        accountScope.launch {
             val accountId = currentAccountId ?: return@launch
             syncManager.syncNow(accountId, SyncWorker.SYNC_TYPE_CALENDAR)
         }
@@ -1301,7 +1311,7 @@ class AccountDetailViewModel @Inject constructor(
      * Tracks syncing state for visual feedback.
      */
     fun syncCalendar(calendarId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             // Add to syncing set
             _syncingCalendarIds.value = _syncingCalendarIds.value + calendarId
             
@@ -1321,7 +1331,7 @@ class AccountDetailViewModel @Inject constructor(
      * Sync all address books for the current account.
      */
     fun syncAllAddressBooks() {
-        viewModelScope.launch {
+        accountScope.launch {
             val accountId = currentAccountId ?: run {
                 Timber.tag("AccountDetailViewModel").e("syncAllAddressBooks: currentAccountId is null")
                 return@launch
@@ -1336,7 +1346,7 @@ class AccountDetailViewModel @Inject constructor(
      * Tracks syncing state for visual feedback.
      */
     fun syncAddressBook(addressBookId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             // Add to syncing set
             _syncingAddressBookIds.value = _syncingAddressBookIds.value + addressBookId
             
@@ -1404,7 +1414,7 @@ class AccountDetailViewModel @Inject constructor(
      * Syncs all selected calendars, address books, and webcal subscriptions in parallel.
      */
     fun syncSelectedCollections() {
-        viewModelScope.launch {
+        accountScope.launch {
             val accountId = currentAccountId ?: return@launch
             
             // Add all selected items to syncing sets
@@ -1466,7 +1476,7 @@ class AccountDetailViewModel @Inject constructor(
      * Toggle synchronization for a calendar.
      */
     fun toggleCalendarSync(calendarId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val calendar = _calendars.value.find { it.id == calendarId } ?: return@withContext
                 val newSyncEnabled = !calendar.syncEnabled
@@ -1494,7 +1504,7 @@ class AccountDetailViewModel @Inject constructor(
      * Toggle read-only mode for a calendar.
      */
     fun toggleCalendarReadOnly(calendarId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val calendar = _calendars.value.find { it.id == calendarId } ?: return@withContext
                 val newForceReadOnly = !calendar.forceReadOnly
@@ -1523,7 +1533,7 @@ class AccountDetailViewModel @Inject constructor(
      * Update calendar color.
      */
     fun updateCalendarColor(calendarId: Long, color: Int) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val calendar = _calendars.value.find { it.id == calendarId } ?: return@withContext
                 calendarRepository.update(calendar.copy(color = color))
@@ -1535,7 +1545,7 @@ class AccountDetailViewModel @Inject constructor(
      * Rename a calendar.
      */
     fun renameCalendar(calendarId: Long, newDisplayName: String) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val result = renameCalendarUseCase(calendarId, newDisplayName)
                 when (result) {
@@ -1554,7 +1564,7 @@ class AccountDetailViewModel @Inject constructor(
      * Update calendar settings (WiFi-only, force read-only, sync interval).
      */
     fun updateCalendarSettings(calendarId: Long, wifiOnlySync: Boolean, forceReadOnly: Boolean, syncIntervalMinutes: Int?) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val calendar = _calendars.value.find { it.id == calendarId } ?: return@withContext
                 calendarRepository.update(calendar.copy(
@@ -1570,7 +1580,7 @@ class AccountDetailViewModel @Inject constructor(
      * Rename an address book.
      */
     fun renameAddressBook(addressBookId: Long, newDisplayName: String) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val result = renameAddressBookUseCase(addressBookId, newDisplayName)
                 when (result) {
@@ -1589,7 +1599,7 @@ class AccountDetailViewModel @Inject constructor(
      * Update address book settings (WiFi-only, sync interval).
      */
     fun updateAddressBookSettings(addressBookId: Long, wifiOnlySync: Boolean, syncIntervalMinutes: Int?) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val addressBook = _addressBooks.value.find { it.id == addressBookId } ?: return@withContext
                 addressBookRepository.update(addressBook.copy(
@@ -1604,7 +1614,7 @@ class AccountDetailViewModel @Inject constructor(
      * Toggle synchronization for an address book.
      */
     fun toggleAddressBookSync(addressBookId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val addressBook = _addressBooks.value.find { it.id == addressBookId } ?: return@withContext
                 try {
@@ -1625,7 +1635,7 @@ class AccountDetailViewModel @Inject constructor(
      * Toggle sync for a WebCal subscription.
      */
     fun toggleWebCalSync(subscriptionId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val subscription = _webCalSubscriptions.value.find { it.id == subscriptionId } ?: return@withContext
                 val newSyncEnabled = !subscription.syncEnabled
@@ -1639,7 +1649,7 @@ class AccountDetailViewModel @Inject constructor(
                     val androidCalId = subscription.androidCalendarId
                     val account = _account.value
                     if (androidCalId != null && account != null) {
-                        viewModelScope.launch(Dispatchers.IO) {
+                        accountScope.launch(Dispatchers.IO) {
                             try {
                                 Timber.tag("AccountDetailViewModel").d("Deleting WebCal calendar %s from provider (async)", androidCalId)
                                 // Cancel any in-flight WebCal syncs for this account to avoid contention and delays
@@ -1697,7 +1707,7 @@ class AccountDetailViewModel @Inject constructor(
      * and updates the local database.
      */
     fun refreshCollections() {
-        viewModelScope.launch {
+        accountScope.launch {
             val account = _account.value
             if (account == null) {
                 return@launch
@@ -2000,7 +2010,7 @@ class AccountDetailViewModel @Inject constructor(
      * Called when skipEventsDays setting changes.
      */
     fun deleteOldEvents(accountId: Long, daysThreshold: Int) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 try {
                     Timber.d("Deleting events older than $daysThreshold days for account $accountId")
@@ -2050,7 +2060,7 @@ class AccountDetailViewModel @Inject constructor(
      * Load tasks for a specific task list and invoke callback with results.
      */
     fun loadTasksForTaskList(taskListId: Long, onTasksLoaded: (List<Task>) -> Unit) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 taskRepository.getByTaskListId(taskListId).collect { tasks ->
                     withContext(Dispatchers.Main) {
@@ -2065,7 +2075,7 @@ class AccountDetailViewModel @Inject constructor(
      * Sync all task lists for the current account.
      */
     fun syncAllTaskLists() {
-        viewModelScope.launch {
+        accountScope.launch {
             val accountId = currentAccountId ?: return@launch
             syncManager.syncNow(accountId, SyncWorker.SYNC_TYPE_TASKS)
         }
@@ -2075,7 +2085,7 @@ class AccountDetailViewModel @Inject constructor(
      * Toggle sync enabled for a task list.
      */
     fun toggleTaskListSync(taskListId: Long) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val taskList = _taskLists.value.find { it.id == taskListId } ?: return@withContext
                 taskListRepository.update(taskList.copy(syncEnabled = !taskList.syncEnabled))
@@ -2087,7 +2097,7 @@ class AccountDetailViewModel @Inject constructor(
      * Toggle task completion status.
      */
     fun toggleTaskCompletion(task: Task) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val newStatus = if (task.isCompleted()) TaskStatus.NEEDS_ACTION else TaskStatus.COMPLETED
                 val completedTime = if (newStatus == TaskStatus.COMPLETED) System.currentTimeMillis() else null
@@ -2109,7 +2119,7 @@ class AccountDetailViewModel @Inject constructor(
      * Delete a task (mark as deleted for sync).
      */
     fun deleteTask(task: Task) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 // Mark as deleted instead of actually deleting - will be synced to server
                 taskRepository.update(task.copy(deleted = true, dirty = true))
@@ -2131,7 +2141,7 @@ class AccountDetailViewModel @Inject constructor(
         priority: TaskPriority,
         status: TaskStatus
     ) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 val taskList = _taskLists.value.find { it.id == taskListId } ?: return@withContext
                 val uid = java.util.UUID.randomUUID().toString()
@@ -2164,7 +2174,7 @@ class AccountDetailViewModel @Inject constructor(
      * Update an existing task.
      */
     fun updateTask(task: Task) {
-        viewModelScope.launch {
+        accountScope.launch {
             withContext(Dispatchers.IO) {
                 taskRepository.update(task.copy(
                     lastModified = System.currentTimeMillis(),

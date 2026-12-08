@@ -1,5 +1,6 @@
 package com.davy.data.remote.oauth
 
+import com.davy.data.remote.tls.PinScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -89,9 +90,11 @@ class NextcloudLoginFlowV2 @Inject constructor(
         
         Timber.d("Initiating Nextcloud Login Flow v2 at: $initiationUrl")
         
+        // The call runs on OkHttp's thread: the tag carries this coroutine's pin scope there.
         val request = Request.Builder()
             .url(initiationUrl)
             .post("".toRequestBody())
+            .tag(PinScope::class.java, PinScope.current())
             .build()
         
         try {
@@ -193,6 +196,7 @@ class NextcloudLoginFlowV2 @Inject constructor(
 
                 val request = Request.Builder()
                     .url(initiation.pollEndpoint)
+                    .tag(PinScope::class.java, PinScope.current())
                     .post(
                         requestBodyJson.toRequestBody("application/json".toMediaType())
                     )

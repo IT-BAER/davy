@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.repository.AccountRepository
 import com.davy.data.repository.CalendarRepository
 import com.davy.data.repository.ContactRepository
@@ -137,7 +138,9 @@ class SyncWorker @AssistedInject constructor(
                 syncAllAccounts(syncType, forceWebCal)
             } else {
                 Timber.d("→ Syncing account ID: $accountId, type: $syncType")
-                syncAccount(accountId, syncType, calendarId, addressBookId, forceWebCal, pushOnly) // Pass push-only flag
+                PinScope.forAccount(accountId) {
+                    syncAccount(accountId, syncType, calendarId, addressBookId, forceWebCal, pushOnly)
+                }
             }
 
             Timber.d("========================================")
@@ -188,7 +191,7 @@ class SyncWorker @AssistedInject constructor(
         Timber.d("Found ${accounts.size} accounts to sync")
         
         for (account in accounts) {
-            syncAccount(account.id, syncType, -1L, -1L, forceWebCal)
+            PinScope.forAccount(account.id) { syncAccount(account.id, syncType, -1L, -1L, forceWebCal) }
         }
     }
     

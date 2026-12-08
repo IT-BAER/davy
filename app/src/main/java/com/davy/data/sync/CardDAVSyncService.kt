@@ -10,6 +10,7 @@ import com.davy.data.remote.carddav.ContactDelete
 import com.davy.data.remote.carddav.ContactPut
 import com.davy.data.remote.carddav.VCardParser
 import com.davy.data.remote.carddav.VCardSerializer
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.repository.AddressBookRepository
 import com.davy.data.repository.ContactRepository
 import com.davy.data.sync.groups.AndroidGroupManager
@@ -89,6 +90,9 @@ class CardDAVSyncService @Inject constructor(
         }
     }
 
+    /** IO with the certificate pins of [account]. */
+    private fun io(account: Account) = Dispatchers.IO + PinScope.context(PinScope.Account(account.id))
+
     data class SyncResult(
         val addressBooksAdded: Int = 0,
         val contactsDownloaded: Int = 0,
@@ -97,7 +101,7 @@ class CardDAVSyncService @Inject constructor(
         val errors: Int = 0
     )
 
-    suspend fun syncAccount(account: Account, pushOnly: Boolean = false): SyncResult = withContext(Dispatchers.IO) {
+    suspend fun syncAccount(account: Account, pushOnly: Boolean = false): SyncResult = withContext(io(account)) {
         Timber.d("========================================")
         Timber.d("Starting CardDAV sync for account: ${account.accountName}")
         if (pushOnly) Timber.d("Mode: PUSH-ONLY (upload local changes, no download)")
@@ -115,7 +119,7 @@ class CardDAVSyncService @Inject constructor(
      * Sync a specific address book.
      * Returns SyncResult with statistics for this address book only.
      */
-    suspend fun syncAddressBook(account: Account, addressBook: AddressBook, pushOnly: Boolean = false): SyncResult = withContext(Dispatchers.IO) {
+    suspend fun syncAddressBook(account: Account, addressBook: AddressBook, pushOnly: Boolean = false): SyncResult = withContext(io(account)) {
         Timber.d("========================================")
         Timber.d("Starting CardDAV sync for address book: ${addressBook.displayName}")
         if (pushOnly) Timber.d("Mode: PUSH-ONLY (upload local changes, no download)")

@@ -2,6 +2,7 @@ package com.davy.domain.usecase
 
 import com.davy.data.local.CredentialStore
 import com.davy.data.remote.caldav.CalDAVClient
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.repository.AccountRepository
 import com.davy.data.repository.AddressBookRepository
 import javax.inject.Inject
@@ -33,13 +34,15 @@ class RenameAddressBookUseCase @Inject constructor(
             ?: return Result.Error("Password not found in credential store")
         
         // Update on server via PROPPATCH
-        val response = caldavClient.proppatchCollection(
-            collectionUrl = addressBook.url,
-            username = account.username,
-            password = password,
-            propertyName = "displayname",
-            propertyValue = newDisplayName
-        )
+        val response = PinScope.forAccount(account.id) {
+            caldavClient.proppatchCollection(
+                collectionUrl = addressBook.url,
+                username = account.username,
+                password = password,
+                propertyName = "displayname",
+                propertyValue = newDisplayName
+            )
+        }
         
         if (!response.isSuccessful) {
             return Result.Error("Failed to rename address book on server: ${response.error ?: "HTTP ${response.statusCode}"}")

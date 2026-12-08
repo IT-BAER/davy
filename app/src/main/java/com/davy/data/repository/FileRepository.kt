@@ -5,6 +5,7 @@ import com.davy.data.local.dao.FileDao
 import com.davy.data.local.entity.FileEntryEntity
 import com.davy.data.local.entity.FileLocalEntity
 import com.davy.data.local.entity.FilePinEntity
+import com.davy.data.remote.tls.PinScope
 import com.davy.data.remote.webdav.ChunkedUploader
 import com.davy.data.remote.webdav.DavAuth
 import com.davy.data.remote.webdav.DavHttpException
@@ -60,7 +61,7 @@ class AccountFilesSource @Inject constructor(
         if (!filesEnabled) return null
         val url = filesUrl?.toHttpUrlOrNull() ?: return null
         val password = credentialStore.getPassword(id) ?: return null
-        return FilesAccount(id, getDisplayNameOrUsername(), url, DavAuth(username, password))
+        return FilesAccount(id, getDisplayNameOrUsername(), url, DavAuth(username, password, PinScope.Account(id)))
     }
 }
 

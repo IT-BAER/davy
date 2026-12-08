@@ -1,6 +1,9 @@
 package com.davy.data.remote.tls
 
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -128,6 +131,77 @@ class TofuTlsTest {
     }
 
     @Test
+    fun `SEC-1 a connection opened with one account's pin does not carry another account's request`() {
+        val selfSigned = selfSigned()
+        serve(selfSigned)
+        server.enqueue(MockResponse().setResponseCode(200))
+        val fingerprint = sha256Fingerprint(selfSigned.certificate)
+        pins.byAccount[1] = mapOf(host to setOf(fingerprint))
+        val client = TofuTls.install(OkHttpClient.Builder(), pins, platform).build()
+
+        assertThat(client.call(PinScope.Account(1))).isEqualTo(200)
+        val untrusted = assertThrows<IOException> { client.call(PinScope.Account(2)) }.findUntrustedCertificate()
+
+        assertThat(untrusted!!.fingerprint).isEqualTo(fingerprint)
+        assertThat(untrusted.previousFingerprint).isNull()
+        // Account 2's request, with its credentials, never reached the server.
+        assertThat(server.requestCount).isEqualTo(1)
+        assertThat(client.call(PinScope.Account(1))).isEqualTo(200)
+    }
+
+    @Test
+    fun `SEC-1 M1 a new connection to a certificate another account pinned asks this account to trust it`() {
+        // Names another host: only the pin-aware hostname check lets it through, also on a resumed session.
+        val nas =
+            HeldCertificate
+                .Builder()
+                .commonName("nas")
+                .addSubjectAlternativeName("nas.example")
+                .build()
+        serve(nas)
+        val fingerprint = sha256Fingerprint(nas.certificate)
+        pins.byAccount[1] = mapOf(host to setOf(fingerprint))
+        val client = TofuTls.install(OkHttpClient.Builder(), pins, platform).build()
+
+        assertThat(client.call(PinScope.Account(1))).isEqualTo(200)
+        client.connectionPool.evictAll()
+        val untrusted = assertThrows<IOException> { client.call(PinScope.Account(2)) }.findUntrustedCertificate()
+
+        assertThat(untrusted!!.fingerprint).isEqualTo(fingerprint)
+        assertThat(server.requestCount).isEqualTo(1)
+    }
+
+    @Test
+    fun `SEC-1 a new connection checks the pins of the requesting account only`() {
+        val selfSigned = selfSigned()
+        serve(selfSigned)
+        pins.byAccount[1] = mapOf(host to setOf(sha256Fingerprint(selfSigned.certificate)))
+        pins.byHost[host] = setOf(sha256Fingerprint(selfSigned.certificate))
+
+        val untrusted = assertThrows<IOException> { get(PinScope.Account(2)) }.findUntrustedCertificate()
+
+        assertThat(untrusted!!.previousFingerprint).isNull()
+        assertThat(server.requestCount).isEqualTo(0)
+    }
+
+    @Test
+    fun `SEC-1 a request without a tag takes the account of its coroutine`() {
+        val selfSigned = selfSigned()
+        serve(selfSigned)
+        pins.byAccount[1] = mapOf(host to setOf(sha256Fingerprint(selfSigned.certificate)))
+        val client = TofuTls.install(OkHttpClient.Builder(), pins, platform).build()
+
+        val code =
+            runBlocking(PinScope.context(PinScope.Account(1))) {
+                withContext(Dispatchers.IO) {
+                    client.newCall(Request.Builder().url(server.url("/")).build()).execute().use { it.code }
+                }
+            }
+
+        assertThat(code).isEqualTo(200)
+    }
+
+    @Test
     fun `fingerprint is colon separated upper-case SHA-256`() {
         val fp = sha256Fingerprint(ca.certificate)
 
@@ -140,17 +214,37 @@ class TofuTlsTest {
         server.enqueue(MockResponse().setResponseCode(200))
     }
 
-    private fun get(): Int {
-        val client = TofuTls.install(OkHttpClient.Builder(), pins, platform).build()
-        return client.newCall(Request.Builder().url(server.url("/")).build()).execute().use { it.code }
+    private fun get(scope: PinScope? = null): Int = TofuTls.install(OkHttpClient.Builder(), pins, platform).build().call(scope)
+
+    private fun OkHttpClient.call(scope: PinScope?): Int {
+        val request =
+            Request
+                .Builder()
+                .url(server.url("/"))
+                .apply { scope?.let { tag(PinScope::class.java, it) } }
+                .build()
+        return newCall(request).execute().use { it.code }
     }
 
+    private fun selfSigned(): HeldCertificate =
+        HeldCertificate
+            .Builder()
+            .commonName("nas")
+            .addSubjectAlternativeName(host)
+            .build()
+
+    /** [byHost] holds the pins of requests without an account (setup), [byAccount] those of each account. */
     private class FakePins : PinLookup {
         val byHost = mutableMapOf<String, Set<String>>()
+        val byAccount = mutableMapOf<Long, Map<String, Set<String>>>()
         var lookups = 0
-        override fun pinsForHost(host: String): Set<String> {
+
+        override fun pinsForHost(host: String, scope: PinScope): Set<String> {
             lookups++
-            return byHost[host].orEmpty()
+            return when (scope) {
+                is PinScope.Account -> byAccount[scope.id]?.get(host).orEmpty()
+                else -> byHost[host].orEmpty()
+            }
         }
     }
 }
