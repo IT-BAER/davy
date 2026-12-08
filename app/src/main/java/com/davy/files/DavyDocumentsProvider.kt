@@ -22,6 +22,7 @@ import com.davy.data.remote.webdav.DavPaths
 import com.davy.data.repository.FileRepository
 import com.davy.data.repository.FilesAccountSource
 import com.davy.data.repository.NameClashException
+import com.davy.ui.util.NotificationHelper
 import com.davy.util.NetworkUtils
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
@@ -213,7 +214,7 @@ class DavyDocumentsProvider : DocumentsProvider() {
 
     override fun deleteDocument(documentId: String) {
         val (accountId, path) = DocumentIds.parse(documentId)
-        requireOnline()
+        requireOnline(path)
         io { repository.delete(accountId, path) }
         revokeDocumentPermission(documentId)
         DocumentIds.notifyChildren(ctx, accountId, DavPaths.parentPath(path))
@@ -222,7 +223,7 @@ class DavyDocumentsProvider : DocumentsProvider() {
     override fun renameDocument(documentId: String, displayName: String): String {
         val (accountId, path) = DocumentIds.parse(documentId)
         DocumentIds.checkName(displayName)
-        requireOnline()
+        requireOnline(path)
         val newPath = io { repository.rename(accountId, path, displayName) }
         revokeDocumentPermission(documentId)
         DocumentIds.notifyChildren(ctx, accountId, DavPaths.parentPath(path))
@@ -234,7 +235,7 @@ class DavyDocumentsProvider : DocumentsProvider() {
         val (targetAccount, targetParent) = DocumentIds.parse(targetParentDocumentId)
         // Between accounts the Files app falls back to copying the bytes and deleting the source.
         if (targetAccount != accountId) throw UnsupportedOperationException("Move between accounts")
-        requireOnline()
+        requireOnline(path)
         val newPath = io { repository.move(accountId, path, targetParent) }
         revokeDocumentPermission(sourceDocumentId)
         DocumentIds.notifyChildren(ctx, accountId, DavPaths.parentPath(path))
@@ -246,7 +247,7 @@ class DavyDocumentsProvider : DocumentsProvider() {
         val (accountId, path) = DocumentIds.parse(sourceDocumentId)
         val (targetAccount, targetParent) = DocumentIds.parse(targetParentDocumentId)
         if (targetAccount != accountId) throw UnsupportedOperationException("Copy between accounts")
-        requireOnline()
+        requireOnline(path)
         val newPath = io { repository.copy(accountId, path, targetParent) }
         DocumentIds.notifyChildren(ctx, accountId, targetParent)
         return DocumentIds.of(accountId, newPath)
@@ -289,11 +290,7 @@ class DavyDocumentsProvider : DocumentsProvider() {
      * "wt", as MediaProvider does, so a short write never leaves the old file's tail behind.
      */
     private fun openForWrite(accountId: Long, path: String, mode: String): ParcelFileDescriptor {
-        val entry = try {
-            runBlocking { repository.revalidate(accountId, path) }
-        } catch (e: IOException) {
-            runBlocking { repository.entry(accountId, path) }
-        }
+        val entry = runBlocking { repository.entryForWrite(accountId, path) }
         val temp = repository.newUploadFile(accountId)
         val keepContent = ('r' in mode || 'a' in mode) && 't' !in mode
         if (keepContent && entry != null) {
@@ -330,10 +327,17 @@ class DavyDocumentsProvider : DocumentsProvider() {
         }
     }
 
-    /** R12: changes that need the server fail at once without a network. */
-    private fun requireOnline() {
+    /**
+     * R12: changes that need the server fail at once without a network. The Files app shows its
+     * own generic failure text, so a notification names the reason.
+     */
+    private fun requireOnline(path: String) {
         if (!deps.networkUtils().isConnected()) {
-            throw IllegalStateException(ctx.getString(R.string.files_needs_connection))
+            val reason = ctx.getString(R.string.files_needs_connection)
+            NotificationHelper.showFileNotification(
+                ctx, "files-offline", reason, ctx.getString(R.string.files_offline_text, path.substringAfterLast('/'))
+            )
+            throw IllegalStateException(reason)
         }
     }
 

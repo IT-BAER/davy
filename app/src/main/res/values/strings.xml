@@ -810,6 +810,7 @@ SHA-256 %1$s</string>
     <string name="files_url_needed">DAVy found no Nextcloud files folder. Enter the WebDAV URL of your files.</string>
     <string name="files_checking">Checking…</string>
     <string name="files_needs_connection">Needs a connection</string>
+    <string name="files_offline_text">\"%1$s\" was not changed. Try again when the device is online.</string>
     <string name="file_conflict_title">Saved as a conflict copy</string>
     <string name="file_conflict_text">\"%1$s\" changed on the server while you edited it. Your version is saved as \"%2$s\" in the same folder.</string>
     <string name="file_upload_failed_title">Upload failed</string>

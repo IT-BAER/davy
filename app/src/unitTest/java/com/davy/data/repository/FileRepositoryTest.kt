@@ -17,6 +17,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -319,6 +320,17 @@ class FileRepositoryTest {
         assertThat(dao.getLocal(1, "docs/sub/a.txt")!!.dirty).isTrue()
         assertThat(dao.getLocal(1, "new.txt")!!.dirty).isTrue()
         assertThat(edit.exists()).isTrue()
+    }
+
+    @Test
+    fun `W1 a save while the server is unreachable starts from the cache and never throws`() = runTest {
+        val repo = repo()
+        dao.upsertEntries(listOf(FileEntryEntity(accountId = 1, path = "a.txt", parentPath = "", name = "a.txt", isDir = false, etag = "\"a\"")))
+        repeat(4) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)) }
+
+        assertThat(repo.entryForWrite(1, "a.txt")?.etag).isEqualTo("\"a\"")
+        // Not cached: no second request, the save starts as a new file.
+        assertThat(repo.entryForWrite(1, "new.txt")).isNull()
     }
 
     @Test

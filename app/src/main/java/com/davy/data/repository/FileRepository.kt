@@ -176,6 +176,14 @@ class FileRepository(
         return stat(accountId, path).also { revalidated[key] = now }
     }
 
+    /** The entry a save starts from: fresh when the server answers, else the cached one. */
+    suspend fun entryForWrite(accountId: Long, path: String): FileEntryEntity? = try {
+        revalidate(accountId, path)
+    } catch (e: IOException) {
+        // Cache only: a second request would fail the same way. Unknown means a new file (create-only upload).
+        fileDao.getEntry(accountId, path)
+    }
+
     private suspend fun stat(accountId: Long, path: String): FileEntryEntity? {
         val account = account(accountId)
         val dir = fileDao.getEntry(accountId, path)?.isDir ?: (path == "")

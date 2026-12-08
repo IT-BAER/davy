@@ -771,6 +771,7 @@ SHA-256 %1$s</string>
     <string name="files_url_needed">DAVy hat keinen Nextcloud-Dateiordner gefunden. Gib die WebDAV-URL deiner Dateien ein.</string>
     <string name="files_checking">Wird geprüft…</string>
     <string name="files_needs_connection">Braucht eine Verbindung</string>
+    <string name="files_offline_text">\"%1$s\" wurde nicht geändert. Versuche es erneut, wenn das Gerät online ist.</string>
     <string name="file_conflict_title">Als Konfliktkopie gespeichert</string>
     <string name="file_conflict_text">\"%1$s\" hat sich auf dem Server geändert, während du es bearbeitet hast. Deine Version ist als \"%2$s\" im selben Ordner gespeichert.</string>
     <string name="file_upload_failed_title">Hochladen fehlgeschlagen</string>
