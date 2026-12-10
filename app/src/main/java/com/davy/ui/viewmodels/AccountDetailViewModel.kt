@@ -56,6 +56,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import timber.log.Timber
+import kotlin.coroutines.cancellation.CancellationException
 import javax.inject.Inject
 import kotlin.time.Duration.Companion.minutes
 
@@ -120,9 +121,18 @@ class AccountDetailViewModel @Inject constructor(
         val account = _account.value ?: return
         accountScope.launch(Dispatchers.IO) {
             try {
-                val urls = listOfNotNull(account.serverUrl, account.filesUrl) + davUrls()
-                urls.distinctBy { it.toHttpUrlOrNull()?.let { u -> u.host to u.port } }.forEach { url ->
+                fun probe(url: String) =
                     httpClient.newCall(okhttp3.Request.Builder().url(url).head().build()).execute().close()
+                val urls = listOfNotNull(account.serverUrl, account.filesUrl) + collectionUrls()
+                urls.distinctBy { it.toHttpUrlOrNull()?.let { u -> u.host to u.port } }.forEach(::probe)
+                // A rejected origin that no longer shows an untrusted certificate is forgotten, not reported.
+                certificatePins.rejectedOrigins(account.id).forEach { origin ->
+                    try {
+                        probe(origin)
+                    } catch (e: java.io.IOException) {
+                        if (e.findUntrustedCertificate() != null) throw e
+                    }
+                    certificatePins.forgetRejected(account.id, origin)
                 }
                 _certificateCheck.value = CertificateCheckResult.Trusted
             } catch (e: java.io.IOException) {
@@ -139,8 +149,12 @@ class AccountDetailViewModel @Inject constructor(
     }
 
     /** Collection URLs of the account: their hosts may differ from the server host. */
-    private fun davUrls(): List<String> =
+    private fun collectionUrls(): List<String> =
         _calendars.value.map { it.calendarUrl } + _addressBooks.value.map { it.url } + _taskLists.value.map { it.url }
+
+    /** Collection URLs and origins the account's own requests were rejected on: hosts besides the server host. */
+    private fun davUrls(): List<String> =
+        collectionUrls() + _account.value?.let { certificatePins.rejectedOrigins(it.id) }.orEmpty()
 
     fun trustServerCertificate() {
         val prompt = _certificatePrompt.value ?: return
@@ -154,14 +168,14 @@ class AccountDetailViewModel @Inject constructor(
             }
             com.davy.ui.components.TrustTarget.PENDING_FILES_URL -> {
                 // Stored with the URL by saveFilesUrl, only once the validation passed.
-                certificatePins.accept(prompt.host, prompt.fingerprint)
+                certificatePins.accept(prompt.host, prompt.fingerprint, prompt.port)
                 saveFilesUrl(pending!!.first)
                 return
             }
             com.davy.ui.components.TrustTarget.SERVER -> account.copy(certificateFingerprint = prompt.fingerprint)
             com.davy.ui.components.TrustTarget.FILES -> account.copy(filesCertificateFingerprint = prompt.fingerprint)
             com.davy.ui.components.TrustTarget.DAV_HOST -> {
-                val pins = HostPins.with(account.extraCertificatePins, prompt.host, prompt.fingerprint)
+                val pins = HostPins.with(account.extraCertificatePins, prompt.host, prompt.fingerprint, prompt.port)
                 account.copy(extraCertificatePins = pins)
             }
         }
@@ -258,6 +272,8 @@ class AccountDetailViewModel @Inject constructor(
                 pendingFilesInput = null
                 val current = _account.value ?: account
                 saveAccount(current.withFilesUrl(filesUrl.toString(), certificatePins.consumeAccepted(filesUrl.toString())))
+                // Another port's accept from this dialog must not reach another account's dialog.
+                certificatePins.discard(url.host)
                 _filesSetup.value = FilesSetupState.Idle
             } catch (e: FilesUrlException) {
                 pendingFilesInput = null
@@ -288,7 +304,15 @@ class AccountDetailViewModel @Inject constructor(
     private suspend fun saveAccount(updated: Account) {
         accountRepository.update(updated)
         _account.value = updated
-        accountSyncConfigurationManager.scheduleServiceSpecificSync(updated.id, preserve = true)
+        // Saved: a scheduling failure is reported as such, and the next app start schedules again.
+        try {
+            accountSyncConfigurationManager.scheduleServiceSpecificSync(updated.id, preserve = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "Scheduling sync of account %d failed", updated.id)
+            _errorMessage.value = "Saved, but its sync could not be scheduled: ${e.message}"
+        }
     }
 
     // PERFORMANCE: Internal individual StateFlows for flexibility

@@ -172,6 +172,29 @@ class TofuTlsTest {
     }
 
     @Test
+    fun `RV5-L1 a removed pin stops working on a pooled or resumed connection`() {
+        val nas =
+            HeldCertificate
+                .Builder()
+                .commonName("nas")
+                .addSubjectAlternativeName("nas.example")
+                .build()
+        serve(nas)
+        server.enqueue(MockResponse().setResponseCode(200))
+        val fingerprint = sha256Fingerprint(nas.certificate)
+        pins.byAccount[1] = mapOf(host to setOf(fingerprint))
+        val client = TofuTls.install(OkHttpClient.Builder(), pins, platform).build()
+        assertThat(client.call(PinScope.Account(1))).isEqualTo(200)
+
+        pins.byAccount.remove(1)
+
+        assertThat(assertThrows<IOException> { client.call(PinScope.Account(1)) }.findUntrustedCertificate()).isNotNull()
+        client.connectionPool.evictAll()
+        assertThat(assertThrows<IOException> { client.call(PinScope.Account(1)) }.findUntrustedCertificate()).isNotNull()
+        assertThat(server.requestCount).isEqualTo(1)
+    }
+
+    @Test
     fun `SEC-1 a new connection checks the pins of the requesting account only`() {
         val selfSigned = selfSigned()
         serve(selfSigned)

@@ -63,7 +63,8 @@ class FileRepositoryTest {
         basePath: String = "/dav/",
         chunkThreshold: Long = 10L * 1024 * 1024,
         uploadWaiting: suspend (Long, String) -> Boolean = { _, _ -> true },
-        client: WebDavFileClient = WebDavFileClient(OkHttpClient())
+        client: WebDavFileClient = WebDavFileClient(OkHttpClient()),
+        setModified: (File, Long) -> Boolean = File::setLastModified
     ): FileRepository {
         val account = FilesAccount(1, "Test", server.url(basePath), DavAuth("alice", "secret"))
         val source = object : FilesAccountSource {
@@ -71,7 +72,7 @@ class FileRepositoryTest {
             override suspend fun all() = listOf(account)
         }
         val dirs = FileCacheDirs(File(tmp, "cache"), File(tmp, "pins"), File(tmp, "uploads"))
-        return FileRepository(dao, source, client, dirs, clock, chunkThreshold, chunkSize = 10, uploadWaiting = uploadWaiting)
+        return FileRepository(dao, source, client, dirs, clock, chunkThreshold, chunkSize = 10, uploadWaiting = uploadWaiting, setModified = setModified)
     }
 
     private fun multistatus(vararg items: String) = MockResponse().setResponseCode(207)
@@ -164,9 +165,12 @@ class FileRepositoryTest {
         assertThat(result.etag).isEqualTo("\"c1\"")
         assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"old\"")
         assertThat(server.takeRequest().method).isEqualTo("GET")
+        // The GET showed another file at the path: nothing is sent there, only the copy.
         val copy = server.takeRequest()
+        assertThat(copy.path).contains("conflict")
         assertThat(copy.getHeader("If-None-Match")).isEqualTo("*")
         assertThat(copy.body.readUtf8()).isEqualTo("data")
+        assertThat(server.requestCount).isEqualTo(3)
     }
 
     @Test
@@ -273,6 +277,119 @@ class FileRepositoryTest {
 
         assertThat(recovered.map { it.path to it.file.path }).containsExactly("docs/a.txt" to saved.path)
         assertThat(File(dao.getLocal(1, "docs/a.txt")!!.localPath).readText()).isEqualTo("edit")
+    }
+
+    @Test
+    fun `RV9-L2 an unrecorded save stays as a conflict copy when a newer save holds the path`() = runTest {
+        val repo = repo()
+        // The first save closed, but recording it failed: released without a row.
+        val first = repo.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("first edit") }
+        repo.armSave(first)
+        repo.releaseSave(first)
+        // The reopened file did not show the first edit; the second save is recorded on top of the old content.
+        val second = repo.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("second edit") }
+        second.setLastModified(first.lastModified() + 1000)
+        repo.armSave(second)
+        repo.recordPendingUpload(1, "docs/a.txt", "\"e0\"", second)
+        repo.saveQueued(second)
+
+        val recovered = repo.recoverSaves(setOf(1))
+
+        val copy = recovered.single()
+        assertThat(copy.path).isNotEqualTo("docs/a.txt")
+        assertThat(copy.path).startsWith("docs/")
+        assertThat(File(dao.getLocal(1, copy.path)!!.localPath).readText()).isEqualTo("first edit")
+        assertThat(File(dao.getLocal(1, "docs/a.txt")!!.localPath).readText()).isEqualTo("second edit")
+    }
+
+    @Test
+    fun `RV9-L2 an unrecorded save equal to the newer save is dropped`() = runTest {
+        val repo = repo()
+        val first = repo.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("same") }
+        repo.armSave(first)
+        repo.releaseSave(first)
+        val second = repo.newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("same") }
+        second.setLastModified(first.lastModified() + 1000)
+        repo.armSave(second)
+        repo.recordPendingUpload(1, "docs/a.txt", "\"e0\"", second)
+        repo.saveQueued(second)
+
+        assertThat(repo.recoverSaves(setOf(1))).isEmpty()
+        assertThat(first.exists()).isFalse()
+    }
+
+    @Test
+    fun `RV5-L2 an unfinished save whose future time cannot be reset waits the quiet period, not for the clock`() = runTest {
+        val unfinished = repo().newSaveFile(1, "docs/a.txt", "\"e0\"").apply { writeText("edit") }
+        unfinished.setLastModified(clock.millis() + 3L * 24 * 3600_000)
+        val repo = repo(setModified = { _, _ -> false })
+        // First sight starts the quiet period: the writer may still hold the file.
+        assertThat(repo.recoverSaves(setOf(1))).isEmpty()
+
+        clock.advance(10 * 60_000L + 1)
+
+        assertThat(repo.recoverSaves(setOf(1)).map { it.file.path }).containsExactly(unfinished.path)
+    }
+
+    /** A save recorded from the old server's ETag, kept dirty across a files URL change. */
+    private suspend fun FileRepository.editKeptAcrossUrlChange(): File {
+        val saved = newSaveFile(1, "docs/a.txt", "\"old\"").apply { writeText("edit") }
+        armSave(saved)
+        recordPendingUpload(1, "docs/a.txt", "\"old\"", saved)
+        saveQueued(saved)
+        forgetServer(1)
+        return saved
+    }
+
+    @Test
+    fun `RV10-03 a new URL of the same server takes the edit at its path with the old ETag`() = runTest {
+        val repo = repo()
+        val saved = repo.editKeptAcrossUrlChange()
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n1\""))
+
+        val result = repo.upload(1, "docs/a.txt", saved, expectedEtag = "\"old\"")
+
+        assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"old\"")
+        assertThat(result.conflict).isFalse()
+        assertThat(result.path).isEqualTo("docs/a.txt")
+    }
+
+    @Test
+    fun `RV6-L1 a new server without the file gets the edit at its path, created only`() = runTest {
+        val repo = repo()
+        val saved = repo.editKeptAcrossUrlChange()
+        server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"n1\""))
+
+        val result = repo.upload(1, "docs/a.txt", saved, expectedEtag = "\"old\"")
+
+        assertThat(server.takeRequest().getHeader("If-Match")).isEqualTo("\"old\"")
+        assertThat(server.takeRequest().method).isEqualTo("GET")
+        val create = server.takeRequest()
+        assertThat(create.path).endsWith("/docs/a.txt")
+        assertThat(create.getHeader("If-None-Match")).isEqualTo("*")
+        assertThat(result.conflict).isFalse()
+        assertThat(result.path).isEqualTo("docs/a.txt")
+    }
+
+    @Test
+    fun `RV6-L1 a different file at the path on the new server stays, the edit goes to a conflict copy`() = runTest {
+        val repo = repo()
+        val saved = repo.editKeptAcrossUrlChange()
+        server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("ETag", "\"s1\"").setBody("other"))
+        server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"c1\""))
+
+        val result = repo.upload(1, "docs/a.txt", saved, expectedEtag = "\"old\"")
+
+        repeat(2) { server.takeRequest() }
+        val copy = server.takeRequest()
+        assertThat(copy.path).doesNotContain("/docs/a.txt")
+        assertThat(copy.getHeader("If-None-Match")).isEqualTo("*")
+        assertThat(server.requestCount).isEqualTo(3)
+        assertThat(result.conflict).isTrue()
+        assertThat(result.path).isNotEqualTo("docs/a.txt")
     }
 
     @Test
@@ -507,6 +624,8 @@ class FileRepositoryTest {
         assertThat(requests.map { it.method }).containsExactly("PROPFIND", "MKCOL", "PUT", "PUT", "PUT", "PROPFIND", "MOVE").inOrder()
         assertThat(requests[1].path).startsWith("/remote.php/dav/uploads/alice/davy-")
         assertThat(requests[6].getHeader("Destination")).endsWith("/remote.php/dav/files/alice/big.bin")
+        // A file created there after the check stays: the server refuses the assembly.
+        assertThat(requests[6].getHeader("Overwrite")).isEqualTo("F")
     }
 
     @Test

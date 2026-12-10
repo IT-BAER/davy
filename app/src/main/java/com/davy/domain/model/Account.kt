@@ -78,22 +78,43 @@ data class Account(
     private fun hostOf(url: String?): String? = url?.toHttpUrlOrNull()?.host
 }
 
-/** Certificate pins of further hosts, stored as one "host fingerprint" line per host. */
+/** Certificate pin of a further host; [port] -1 covers every port of the host. */
+data class HostPin(
+    val host: String,
+    val fingerprint: String,
+    val port: Int = -1,
+)
+
+/** Certificate pins of further hosts, one "host fingerprint [port]" line each; lines without a port predate 1.3.0. */
 object HostPins {
-    fun parse(text: String?): Map<String, String> =
+    fun parse(text: String?): List<HostPin> =
         text
             .orEmpty()
             .lineSequence()
             .map { it.trim().split(' ') }
-            .filter { it.size == 2 && it[0].isNotEmpty() && it[1].isNotEmpty() }
-            .associate { it[0].lowercase() to it[1] }
+            .filter { it.size in 2..COLUMNS_WITH_PORT && it[0].isNotEmpty() && it[1].isNotEmpty() }
+            .mapNotNull { parts ->
+                val port = parts.getOrNull(2)?.let { it.toIntOrNull() ?: return@mapNotNull null } ?: -1
+                HostPin(parts[0].lowercase(), parts[1], port)
+            }.toList()
 
-    /** [text] with [host] pinned to [fingerprint]. */
-    fun with(text: String?, host: String, fingerprint: String): String =
-        format(parse(text) + (host.lowercase() to fingerprint))!!
+    /** Fingerprints pinned for [host] on any port: the TLS check knows the host only. */
+    fun forHost(text: String?, host: String): Set<String> =
+        parse(text).filter { it.host == host.lowercase() }.map { it.fingerprint }.toSet()
 
-    fun format(pins: Map<String, String>): String? =
-        pins.entries.joinToString("\n") { "${it.key} ${it.value}" }.takeIf { it.isNotEmpty() }
+    /** [text] with [host] on [port] pinned to [fingerprint]; replaces that port and the lines that cover every port. */
+    fun with(text: String?, host: String, fingerprint: String, port: Int = -1): String {
+        val pin = HostPin(host.lowercase(), fingerprint, port)
+        val kept = parse(text).filterNot { it.host == pin.host && (it.port == port || it.port < 0 || port < 0) }
+        return format(kept + pin)!!
+    }
+
+    fun format(pins: List<HostPin>): String? =
+        pins
+            .joinToString("\n") { "${it.host} ${it.fingerprint}" + if (it.port < 0) "" else " ${it.port}" }
+            .takeIf { it.isNotEmpty() }
+
+    private const val COLUMNS_WITH_PORT = 3
 }
 
 /**

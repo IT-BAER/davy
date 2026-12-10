@@ -59,8 +59,17 @@ fun AccountSettingsScreen(
             viewModel.loadAccount(accountId)
         }
     }
-    
+
+    val errorHostState = remember { SnackbarHostState() }
+    LaunchedEffect(uiState.errorMessage) {
+        uiState.errorMessage?.let { message ->
+            errorHostState.showSnackbar(message = message, duration = SnackbarDuration.Long)
+            viewModel.clearError()
+        }
+    }
+
     Scaffold(
+        snackbarHost = { SnackbarHost(errorHostState) },
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(id = com.davy.R.string.account_settings)) },
@@ -1699,10 +1708,11 @@ private fun ServerCertificateSection(
 
 @Suppress("FunctionNaming") // Composable names start with a capital letter.
 @Composable
-private fun HostPinTexts(hostPins: Map<String, String>) {
-    hostPins.forEach { (host, fingerprint) ->
+private fun HostPinTexts(hostPins: List<com.davy.domain.model.HostPin>) {
+    hostPins.forEach { pin ->
+        val host = if (pin.port < 0) pin.host else "${pin.host}:${pin.port}"
         Text(
-            text = stringResource(id = com.davy.R.string.certificate_host_pinned, host, fingerprint),
+            text = stringResource(id = com.davy.R.string.certificate_host_pinned, host, pin.fingerprint),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

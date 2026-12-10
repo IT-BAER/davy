@@ -1880,7 +1880,11 @@ class AddAccountViewModel @Inject constructor(
 
                 // Step 3: Create account. Endpoints on other hosts keep the certificates trusted for them.
                 val serverPin = certificatePins.consumeAccepted(normalizedUrl)
-                val filesPin = filesUrl?.let { certificatePins.consumeAcceptedOtherHost(it, normalizedUrl) }
+                val filesPin =
+                    filesUrl
+                        ?.let { certificatePins.consumeAcceptedHosts(listOf(it), except = listOf(normalizedUrl)) }
+                        ?.firstOrNull()
+                        ?.fingerprint
                 val hostPins =
                     certificatePins.consumeAcceptedHosts(
                         listOf(
@@ -2244,17 +2248,20 @@ class AddAccountViewModel @Inject constructor(
         }
     }
 
-    /** Hosts trusted here: an abandoned add forgets them; after an add they last until the process ends. */
+    /**
+     * Hosts trusted here, forgotten when the screen goes: an added account holds its pins in its own row,
+     * and a leftover accept (an unstored redirect hop) must not reach another account's dialog.
+     */
     private val trustedHosts = mutableSetOf<String>()
 
     override fun onCleared() {
-        if (!_uiState.value.accountCreated) trustedHosts.forEach(certificatePins::discard)
+        trustedHosts.forEach(certificatePins::discard)
     }
 
     /** The user trusts the shown certificate: remember it and repeat the add. */
     fun onTrustCertificate() {
         val prompt = _uiState.value.certificatePrompt ?: return
-        certificatePins.accept(prompt.host, prompt.fingerprint)
+        certificatePins.accept(prompt.host, prompt.fingerprint, prompt.port)
         trustedHosts += prompt.host
         _uiState.value = _uiState.value.copy(certificatePrompt = null)
         if (_uiState.value.loginMethod == LoginMethod.WEBDAV_FILES) onAddFilesAccountClicked() else onAddAccountClicked()
@@ -2325,7 +2332,10 @@ class AddAccountViewModel @Inject constructor(
                     filesUrl = filesUrl.toString(),
                     // A redirect to another host: that host keeps the certificate trusted for it.
                     filesCertificateFingerprint =
-                        certificatePins.consumeAcceptedOtherHost(filesUrl.toString(), serverUrl),
+                        certificatePins
+                            .consumeAcceptedHosts(listOf(filesUrl.toString()), except = listOf(serverUrl))
+                            .firstOrNull()
+                            ?.fingerprint,
                 )
                 val accountId = accountRepository.insert(account)
                 adding.accountId = accountId

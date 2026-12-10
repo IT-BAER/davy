@@ -23,6 +23,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Refreshes pinned files and folders (R17) and re-sends edits that are still waiting for upload,
@@ -48,7 +49,11 @@ class PinSyncWorker @AssistedInject constructor(
                 val result = repository.syncPins(id)
                 result.dirty.forEach { local ->
                     // A refused edit (401, 403, ...) waits for the user: a new save or "Sync now", not each interval.
-                    if (!manual && FileUploadWorker.lastUploadRefused(applicationContext, id, local.path)) return@forEach
+                    if (!manual) {
+                        val upload = File(local.localPath)
+                        val refused = FileUploadWorker.lastUploadRefused(applicationContext, id, local.path, upload)
+                        if (refused) return@forEach
+                    }
                     FileUploadWorker.enqueue(applicationContext, id, local.path, File(local.localPath), local.etag, retry = true)
                 }
                 if (result.downloaded > 0 || result.removed > 0) {
@@ -71,9 +76,13 @@ class PinSyncWorker @AssistedInject constructor(
             repository.recoverSaves(setOf(accountId)).forEach { save ->
                 FileUploadWorker.enqueue(applicationContext, save.accountId, save.path, save.file, save.baseEtag)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: SQLException) {
             Timber.w(e, "Recovering saves of account %d failed", accountId)
         } catch (e: IOException) {
+            Timber.w(e, "Recovering saves of account %d failed", accountId)
+        } catch (e: IllegalStateException) {
             Timber.w(e, "Recovering saves of account %d failed", accountId)
         }
     }

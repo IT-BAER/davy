@@ -79,7 +79,7 @@ class FileUploadWorker @AssistedInject constructor(
                     applicationContext.getString(R.string.file_upload_failed_title),
                     applicationContext.getString(R.string.file_upload_failed_text, name, "HTTP ${e.code}")
                 )
-                Result.failure(workDataOf(KEY_REFUSED to true))
+                Result.failure(workDataOf(KEY_REFUSED to true, KEY_FILE to file.path, KEY_CODE to e.code))
             }
         } catch (e: FileNotFoundException) {
             // Files are off or the account lacks a URL or password: the edit stays dirty and
@@ -130,6 +130,10 @@ class FileUploadWorker @AssistedInject constructor(
         private const val KEY_FILE = "file"
         private const val KEY_ETAG = "etag"
         private const val KEY_REFUSED = "refused"
+        private const val KEY_CODE = "code"
+
+        // A folder permission, a missing or a conflicting parent may differ at another path.
+        private val PATH_DEPENDENT = setOf(403, 404, 409)
         private const val CHANNEL_ID = "file_transfers"
         const val TAG = "file_upload"
 
@@ -142,10 +146,21 @@ class FileUploadWorker @AssistedInject constructor(
          * True when the last upload of [path] was refused by the server and no newer one waits.
          * Once WorkManager prunes the finished work (older than a day), the edit is sent once more.
          */
-        suspend fun lastUploadRefused(context: Context, accountId: Long, path: String): Boolean =
-            refusedIn(withContext(Dispatchers.IO) {
-                WorkManager.getInstance(context).getWorkInfosForUniqueWork(uniqueName(accountId, path)).get()
-            })
+        suspend fun lastUploadRefused(context: Context, accountId: Long, path: String, file: File): Boolean =
+            withContext(Dispatchers.IO) {
+                val manager = WorkManager.getInstance(context)
+                refusedIn(manager.getWorkInfosForUniqueWork(uniqueName(accountId, path)).get()) ||
+                    refusedWherever(manager.getWorkInfosByTag(TAG).get(), file.path)
+            }
+
+        /** True when [file] was refused for a reason a move keeps: a moved edit keeps its upload file. */
+        fun refusedWherever(infos: List<WorkInfo>, file: String): Boolean =
+            infos.any {
+                it.state == WorkInfo.State.FAILED &&
+                    isRefusal(it.outputData) &&
+                    it.outputData.getString(KEY_FILE) == file &&
+                    it.outputData.getInt(KEY_CODE, 0) !in PATH_DEPENDENT
+            }
 
         /** True while an upload of [path] is queued or running. */
         suspend fun uploadWaiting(context: Context, accountId: Long, path: String): Boolean =

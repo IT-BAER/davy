@@ -50,7 +50,8 @@ class ChunkedUploader(private val client: WebDavFileClient) {
                 .method("MOVE", null)
                 .header("Destination", destination.toString())
                 .header("OC-Total-Length", total.toString())
-                .header("Overwrite", "T")
+                // Create-only: a file made there after the check stays, the server answers 412.
+                .header("Overwrite", if (createOnly) "F" else "T")
             client.execute(assemble, "MOVE .file").use { response ->
                 return response.header("ETag") ?: response.header("OC-ETag")
             }

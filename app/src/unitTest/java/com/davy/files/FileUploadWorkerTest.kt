@@ -101,6 +101,30 @@ class FileUploadWorkerTest {
     }
 
     @Test
+    fun `LOW-11 a refusal that does not depend on the path holds the moved edit, a folder refusal does not`() = runTest {
+        val file = File(tmp, "upload").apply { writeText("edit") }
+        mockkObject(NotificationHelper)
+        try {
+            every { NotificationHelper.showFileNotification(any(), any(), any(), any()) } just Runs
+
+            suspend fun refusedWith(code: Int): WorkInfo {
+                val repository = pending()
+                coEvery { repository.upload(1, "docs/a.txt", file, "\"e1\"") } throws DavHttpException(code, "refused")
+                val output = worker(repository, file).doWork().outputData
+                return WorkInfo(UUID.randomUUID(), WorkInfo.State.FAILED, emptySet(), output)
+            }
+
+            // The edit moved: its upload file is the same, its path is new.
+            assertThat(FileUploadWorker.refusedWherever(listOf(refusedWith(413)), file.path)).isTrue()
+            assertThat(FileUploadWorker.refusedWherever(listOf(refusedWith(401)), file.path)).isTrue()
+            assertThat(FileUploadWorker.refusedWherever(listOf(refusedWith(403)), file.path)).isFalse()
+            assertThat(FileUploadWorker.refusedWherever(listOf(refusedWith(413)), File(tmp, "newer save").path)).isFalse()
+        } finally {
+            unmockkObject(NotificationHelper)
+        }
+    }
+
+    @Test
     fun `an unavailable account is no refusal`() = runTest {
         val file = File(tmp, "upload").apply { writeText("edit") }
         val repository = pending()

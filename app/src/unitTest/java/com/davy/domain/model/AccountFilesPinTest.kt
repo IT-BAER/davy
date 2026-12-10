@@ -79,8 +79,24 @@ class AccountFilesPinTest {
         val two = HostPins.with(one, "c.lan", "C1")
         val replaced = HostPins.with(two, "b.lan", "B2")
 
-        assertThat(HostPins.parse(replaced)).containsExactly("b.lan", "B2", "c.lan", "C1")
-        assertThat(HostPins.parse("broken\n\nd.lan D")).containsExactly("d.lan", "D")
+        assertThat(HostPins.parse(replaced)).containsExactly(HostPin("b.lan", "B2"), HostPin("c.lan", "C1"))
+        assertThat(HostPins.parse("broken\n\nd.lan D")).containsExactly(HostPin("d.lan", "D"))
         assertThat(HostPins.parse(null)).isEmpty()
+    }
+
+    @Test
+    fun `RV6-L4b two ports of one host keep both pins, a known port replaces its own and the port-less line`() {
+        // A line stored before ports were kept: replaced by the first trust with a known port.
+        val legacy = "cal.lan OLD"
+        val first = HostPins.with(legacy, "cal.lan", "A", 443)
+        val both = HostPins.with(first, "Cal.lan", "B", 8443)
+        val renewed = HostPins.with(both, "cal.lan", "A2", 443)
+
+        assertThat(HostPins.forHost(first, "cal.lan")).containsExactly("A")
+        assertThat(HostPins.forHost(both, "cal.lan")).containsExactly("A", "B")
+        assertThat(HostPins.forHost(renewed, "CAL.lan")).containsExactly("A2", "B")
+        assertThat(HostPins.parse(renewed)).containsExactly(HostPin("cal.lan", "B", 8443), HostPin("cal.lan", "A2", 443))
+        // A trust without a known port replaces every line of the host.
+        assertThat(HostPins.forHost(HostPins.with(both, "cal.lan", "C"), "cal.lan")).containsExactly("C")
     }
 }

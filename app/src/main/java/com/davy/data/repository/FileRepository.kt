@@ -104,7 +104,8 @@ class FileRepository(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val cacheLimit: () -> Long = { DEFAULT_CACHE_LIMIT },
     /** True while an upload of the path is queued or running; such a file must not move. */
-    private val uploadWaiting: suspend (accountId: Long, path: String) -> Boolean = { _, _ -> true }
+    private val uploadWaiting: suspend (accountId: Long, path: String) -> Boolean = { _, _ -> true },
+    private val setModified: (File, Long) -> Boolean = File::setLastModified
 ) {
     private class Failure(val at: Long, val message: String?)
 
@@ -139,6 +140,9 @@ class FileRepository(
 
     /** Upload files of saves still open or not yet recorded in this process; [recoverSaves] leaves them alone. */
     private val openSaves = ConcurrentHashMap.newKeySet<String>()
+
+    /** Unfinished saves dated ahead of the clock that could not be reset, with the time recovery first saw them. */
+    private val futureSeen = ConcurrentHashMap<String, Long>()
 
     /** One recovery at a time: two runs over the same note would record its save twice. */
     private val recoverLock = Mutex()
@@ -339,7 +343,8 @@ class FileRepository(
 
     /**
      * Uploads [source] to [path]. [expectedEtag] null means a new file. When the server copy
-     * changed (412), the content goes to a conflict copy next to it instead (D11).
+     * changed (412), the content goes to a conflict copy next to it instead (D11); when the server
+     * has no file at [path] (deleted there, or a new files URL), it is created there.
      */
     suspend fun upload(accountId: Long, path: String, source: File, expectedEtag: String?): UploadResult {
         val account = account(accountId)
@@ -358,26 +363,51 @@ class FileRepository(
             }
         } catch (e: PreconditionFailedException) {
             // A resend of an upload that went through before the process died: nothing to keep apart.
-            serverHolds(account, path, source)?.let { held ->
+            val held = serverHolds(account, path, source)
+            held?.takeUnless { it.missing }?.let { held ->
                 ensureServer(account)
                 if (ifMatch != null && held.etag != null) rememberOwnUpload(accountId, key, ifMatch, expectedEtag, held.etag, epoch)
                 afterUpload(accountId, path, held.etag, source.length())
                 return UploadResult(path, held.etag, conflict = false)
             }
-            val conflictName = DavPaths.conflictName(path.substringAfterLast('/'), LocalDateTime.now(clock))
-            for (n in 1..MAX_NAME_ATTEMPTS) {
-                val conflictPath = join(DavPaths.parentPath(path), DavPaths.numberedName(conflictName, n, isDir = false))
-                try {
-                    val conflictEtag = send(account, conflictPath, source, ifMatch = null, createOnly = true)
-                    afterUpload(accountId, conflictPath, conflictEtag, source.length())
-                    return UploadResult(conflictPath, conflictEtag, conflict = true)
-                } catch (clash: PreconditionFailedException) {
-                    continue
-                }
+            // Only where the server has no file: one with other bytes stays untouched.
+            if (ifMatch != null && held?.missing == true) {
+                createAtPath(account, key, path, source)?.let { return it }
             }
-            throw NameClashException(conflictName)
+            return conflictCopy(account, path, source)
         }
         afterUpload(accountId, path, etag, source.length())
+        return UploadResult(path, etag, conflict = false)
+    }
+
+    /** Sends [source] to a free conflict name next to [path] (D11). */
+    private suspend fun conflictCopy(account: FilesAccount, path: String, source: File): UploadResult {
+        val conflictName = DavPaths.conflictName(path.substringAfterLast('/'), LocalDateTime.now(clock))
+        for (n in 1..MAX_NAME_ATTEMPTS) {
+            val conflictPath = join(DavPaths.parentPath(path), DavPaths.numberedName(conflictName, n, isDir = false))
+            try {
+                val conflictEtag = send(account, conflictPath, source, ifMatch = null, createOnly = true)
+                afterUpload(account.id, conflictPath, conflictEtag, source.length())
+                return UploadResult(conflictPath, conflictEtag, conflict = true)
+            } catch (clash: PreconditionFailedException) {
+                continue
+            }
+        }
+        throw NameClashException(conflictName)
+    }
+
+    /** Sends [source] to [path] only while the server has no file there; null when one exists. */
+    private suspend fun createAtPath(account: FilesAccount, key: String, path: String, source: File): UploadResult? {
+        val etag =
+            try {
+                send(account, path, source, ifMatch = null, createOnly = true)
+            } catch (expected: PreconditionFailedException) {
+                // A file is there.
+                return null
+            }
+        // The file our chain wrote is gone: its ETags say nothing about the new one.
+        if (ownUploads.remove(key) != null) withContext(io) { saveOwnUploads(account.id) }
+        afterUpload(account.id, path, etag, source.length())
         return UploadResult(path, etag, conflict = false)
     }
 
@@ -419,9 +449,16 @@ class FileRepository(
             }
         }
 
-    private class Held(val etag: String?)
+    /** [missing]: the server has no file at the path. */
+    private class Held(
+        val etag: String?,
+        val missing: Boolean = false,
+    )
 
-    /** The server file when its bytes equal [source]; null when they differ or cannot be read. */
+    /**
+     * The server file when its bytes equal [source], [Held.missing] when there is none;
+     * null when they differ or cannot be read.
+     */
     private suspend fun serverHolds(account: FilesAccount, path: String, source: File): Held? = withContext(io) {
         try {
             client.get(DavPaths.urlFor(account.filesUrl, path), account.auth).use { download ->
@@ -429,6 +466,8 @@ class FileRepository(
                 val same = source.inputStream().buffered().use { local -> sameBytes(local, download.body.buffered()) }
                 if (same) Held(download.etag) else null
             }
+        } catch (e: DavHttpException) {
+            if (e.code == HTTP_NOT_FOUND) Held(null, missing = true) else null
         } catch (e: IOException) {
             null
         }
@@ -658,13 +697,17 @@ class FileRepository(
                     note.delete()
                     continue
                 }
-                // A time ahead of the clock (clock set back) starts the quiet period from now.
-                if (!armed && file.lastModified() > clock.millis()) {
-                    file.setLastModified(clock.millis())
-                    continue
-                }
+                // A time ahead of the clock (clock set back) starts the quiet period from now, or from the first
+                // time recovery saw it when the time cannot be reset.
+                val quietSince =
+                    if (!armed && file.lastModified() > clock.millis()) {
+                        if (setModified(file, clock.millis())) continue
+                        futureSeen.getOrPut(file.path) { clock.millis() }
+                    } else {
+                        file.lastModified()
+                    }
                 // The writer may still hold the file through a descriptor that outlived the old process.
-                if (!armed && clock.millis() - file.lastModified() < UNFINISHED_QUIET_MS) continue
+                if (!armed && clock.millis() - quietSince < UNFINISHED_QUIET_MS) continue
                 // Opened, never written, never closed: nothing to keep. Copied for "rw" and left unchanged: the local
                 // copy holds it. A shorter text may be an edit that removed the end, so it stays.
                 if (!armed && (file.length() == 0L || sameContent(file, localLock.withLock { fileDao.getLocal(accountId, path) }))) {
@@ -678,15 +721,30 @@ class FileRepository(
                     if (!armed) old == null
                     else old == null || old.localPath == file.path || !old.dirty || File(old.localPath).lastModified() < file.lastModified()
                 }
-                if (local == null) {
-                    if (armed) file.delete() else continue
-                } else {
+                if (local != null) {
                     recovered += RecoveredSave(accountId, target, file, baseEtag)
+                } else if (armed) {
+                    // A newer unsent edit holds the path, but it was not made on this one (the file never showed it).
+                    if (sameContent(file, localLock.withLock { fileDao.getLocal(accountId, path) })) {
+                        file.delete()
+                    } else {
+                        recovered += keepNextTo(accountId, path, file) ?: continue
+                    }
+                } else {
+                    continue
                 }
                 note.delete()
             }
         }
         recovered
+    }
+
+    /** Records [file] as a new conflict copy next to [path]; null when that name is taken. */
+    private suspend fun keepNextTo(accountId: Long, path: String, file: File): RecoveredSave? {
+        val name = DavPaths.conflictName(path.substringAfterLast('/'), LocalDateTime.now(clock))
+        val copy = join(DavPaths.parentPath(path), name)
+        return recordSave(accountId, copy, null, file) { it == null }
+            ?.let { RecoveredSave(accountId, copy, file, null) }
     }
 
     private fun sameContent(file: File, local: FileLocalEntity?): Boolean {
@@ -1109,6 +1167,7 @@ class FileRepository(
         const val CHUNK_THRESHOLD = 10L * 1024 * 1024
         const val DEFAULT_CACHE_LIMIT = 500L * 1024 * 1024
         private const val MAX_NAME_ATTEMPTS = 50
+        private const val HTTP_NOT_FOUND = 404
         private const val THUMBS = "thumbs"
         private const val OWN_UPLOADS = "own-uploads"
         private const val MAX_OWN_ETAGS = 16
