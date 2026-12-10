@@ -115,7 +115,7 @@ jobs:
     name: Build Release AAB
     needs: validate-changelog
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -158,7 +158,22 @@ jobs:
           EOF
 
       - name: Build Release AAB
-        run: ./gradlew --build-cache --configuration-cache bundleRelease
+        # R8 runs in a fresh daemon, apart from the heap that lint and the tests used.
+        # Every 2 minutes the log shows memory, daemon GC and the busiest processes.
+        run: |
+          ./gradlew --stop
+          ./gradlew --build-cache --configuration-cache bundleRelease &
+          build=$!
+          while kill -0 "$build" 2>/dev/null; do
+            sleep 120 & wait $!
+            kill -0 "$build" 2>/dev/null || break
+            echo "::group::resources $(date -u +%H:%M:%S)"
+            free -m
+            for d in $(jps -l | awk '/GradleDaemon/ {print $1}'); do jstat -gcutil "$d" || true; done
+            ps -eo pid,pcpu,rss,etime,args --sort=-pcpu | head -5 | cut -c1-160 || true
+            echo "::endgroup::"
+          done
+          wait "$build"
 
       - name: Validate release bundle safety
         run: |
