@@ -2,7 +2,9 @@ package com.davy.data.remote.webdav
 
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.File
 import java.util.UUID
 
@@ -52,7 +54,9 @@ class ChunkedUploader(private val client: WebDavFileClient) {
                 .header("OC-Total-Length", total.toString())
                 // Create-only: a file made there after the check stays, the server answers 412.
                 .header("Overwrite", if (createOnly) "F" else "T")
-            client.execute(assemble, "MOVE .file").use { response ->
+            // If-Match would apply to the source ".file"; a tagged If makes the server check the destination.
+            ifMatch?.let { assemble.header("If", "<${destination.encodedPath}> ([$it])") }
+            move(assemble, destination, auth, ifMatch).use { response ->
                 return response.header("ETag") ?: response.header("OC-ETag")
             }
         } catch (e: Exception) {
@@ -61,11 +65,17 @@ class ChunkedUploader(private val client: WebDavFileClient) {
         }
     }
 
-    /**
-     * If-Match on the final MOVE would apply to the source ".file", not the destination, so the
-     * destination ETag is compared by PROPFIND instead. Limit: a change between check and MOVE is lost,
-     * so FileRepository sends updates as one PUT unless they are ten times the chunk threshold.
-     */
+    /** The If check answers 404 when the checked destination was deleted since: that counts as changed. */
+    private fun move(assemble: Request.Builder, destination: HttpUrl, auth: DavAuth, ifMatch: String?): Response =
+        try {
+            client.execute(assemble, "MOVE .file")
+        } catch (e: DavHttpException) {
+            val deleted = e.code == HTTP_NOT_FOUND && ifMatch != null && client.stat(destination, auth) == null
+            if (deleted) throw PreconditionFailedException("Destination ${destination.encodedPath} deleted")
+            throw e
+        }
+
+    /** Fails before any chunk is sent when the destination already changed; the MOVE checks again. */
     private fun checkPrecondition(destination: HttpUrl, auth: DavAuth, ifMatch: String?, createOnly: Boolean) {
         if (ifMatch == null && !createOnly) return
         val current = client.stat(destination, auth)
@@ -85,6 +95,7 @@ class ChunkedUploader(private val client: WebDavFileClient) {
 
     companion object {
         const val DEFAULT_CHUNK_SIZE = 10L * 1024 * 1024
+        private const val HTTP_NOT_FOUND = 404
         private val OCTET = "application/octet-stream".toMediaType()
     }
 }

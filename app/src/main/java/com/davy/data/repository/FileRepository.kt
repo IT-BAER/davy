@@ -414,11 +414,8 @@ class FileRepository(
     private suspend fun send(account: FilesAccount, path: String, source: File, ifMatch: String?, createOnly: Boolean): String? {
         val url = DavPaths.urlFor(account.filesUrl, path)
         val nextcloud = account.nextcloud
-        // Nextcloud checks If-Match on a PUT but not on the chunk MOVE, where a save landing after
-        // our ETag check would be replaced: updates go as one PUT up to the larger limit.
-        val limit = if (ifMatch != null) chunkThreshold * UPDATE_CHUNK_FACTOR else chunkThreshold
         return withContext(io) {
-            if (nextcloud != null && source.length() > limit) {
+            if (nextcloud != null && source.length() > chunkThreshold) {
                 val uploads = DavPaths.urlFor(nextcloud.first, "uploads/${nextcloud.second}", dir = true)
                 ChunkedUploader(client).upload(url, uploads, source, account.auth, chunkSize, ifMatch, createOnly)
             } else {
@@ -1168,7 +1165,6 @@ class FileRepository(
     companion object {
         const val FRESH_MS = 60_000L
         const val CHUNK_THRESHOLD = 10L * 1024 * 1024
-        private const val UPDATE_CHUNK_FACTOR = 10
         const val DEFAULT_CACHE_LIMIT = 500L * 1024 * 1024
         private const val MAX_NAME_ATTEMPTS = 50
         private const val HTTP_NOT_FOUND = 404

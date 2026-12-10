@@ -212,6 +212,92 @@ class WebDavFileClientTest {
         source.delete()
     }
 
+    private fun stat(href: String, etag: String) = MockResponse().setResponseCode(207).setBody(
+        """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>$href</d:href><d:propstat><d:prop>""" +
+            """<d:resourcetype/><d:getcontentlength>25</d:getcontentlength><d:getetag>$etag</d:getetag></d:prop>""" +
+            """<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+    )
+
+    @Test
+    fun `RV12-C1 a chunked update makes the server check the destination ETag on the MOVE`() {
+        val destination = root.resolve("my big.bin")!!
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        repeat(4) { server.enqueue(MockResponse().setResponseCode(201)) }
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n1\""))
+        val source = Files.createTempFile("davy", ".bin").toFile().apply { writeBytes(ByteArray(25) { it.toByte() }) }
+
+        ChunkedUploader(client).upload(destination, server.url("/remote.php/dav/uploads/alice/"), source, auth, chunkSize = 10, ifMatch = "\"e1\"")
+
+        val move = List(7) { server.takeRequest() }.last()
+        assertThat(move.method).isEqualTo("MOVE")
+        assertThat(move.getHeader("If")).isEqualTo("</remote.php/dav/files/alice/my%20big.bin> ([\"e1\"])")
+        assertThat(move.getHeader("If-Match")).isNull()
+        source.delete()
+    }
+
+    @Test
+    fun `RV12-C1 a MOVE the server refuses with 412 fails the upload and removes the upload folder`() {
+        val destination = root.resolve("big.bin")!!
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        repeat(4) { server.enqueue(MockResponse().setResponseCode(201)) }
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(MockResponse().setResponseCode(204))
+        val source = Files.createTempFile("davy", ".bin").toFile().apply { writeBytes(ByteArray(25) { it.toByte() }) }
+
+        assertThrows<PreconditionFailedException> {
+            ChunkedUploader(client).upload(destination, server.url("/remote.php/dav/uploads/alice/"), source, auth, chunkSize = 10, ifMatch = "\"e1\"")
+        }
+
+        val requests = List(8) { server.takeRequest() }
+        assertThat(requests[6].method).isEqualTo("MOVE")
+        assertThat(requests[7].method).isEqualTo("DELETE")
+        assertThat(requests[7].path).isEqualTo(requests[1].path)
+        source.delete()
+    }
+
+    @Test
+    fun `RV12-M1 a MOVE answered 404 because the checked destination was deleted counts as changed`() {
+        val destination = root.resolve("big.bin")!!
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        repeat(4) { server.enqueue(MockResponse().setResponseCode(201)) }
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setResponseCode(204))
+        val source = Files.createTempFile("davy", ".bin").toFile().apply { writeBytes(ByteArray(25) { it.toByte() }) }
+
+        assertThrows<PreconditionFailedException> {
+            ChunkedUploader(client).upload(destination, server.url("/remote.php/dav/uploads/alice/"), source, auth, chunkSize = 10, ifMatch = "\"e1\"")
+        }
+
+        val requests = List(9) { server.takeRequest() }
+        assertThat(requests[7].method).isEqualTo("PROPFIND")
+        assertThat(requests[8].method).isEqualTo("DELETE")
+        source.delete()
+    }
+
+    @Test
+    fun `RV12-M1 a MOVE answered 404 while the destination exists stays a 404`() {
+        val destination = root.resolve("big.bin")!!
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        repeat(4) { server.enqueue(MockResponse().setResponseCode(201)) }
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(stat(destination.encodedPath, "\"e1\""))
+        server.enqueue(MockResponse().setResponseCode(204))
+        val source = Files.createTempFile("davy", ".bin").toFile().apply { writeBytes(ByteArray(25) { it.toByte() }) }
+
+        val e = assertThrows<DavHttpException> {
+            ChunkedUploader(client).upload(destination, server.url("/remote.php/dav/uploads/alice/"), source, auth, chunkSize = 10, ifMatch = "\"e1\"")
+        }
+
+        assertThat(e).isNotInstanceOf(PreconditionFailedException::class.java)
+        assertThat(e.code).isEqualTo(404)
+        source.delete()
+    }
+
     @Test
     fun `conflict name keeps the extension`() {
         val time = java.time.LocalDateTime.of(2026, 12, 7, 23, 5)
