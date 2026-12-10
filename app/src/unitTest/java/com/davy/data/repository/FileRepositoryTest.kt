@@ -629,6 +629,41 @@ class FileRepositoryTest {
     }
 
     @Test
+    fun `RV12-C1 an update up to ten times the chunk threshold goes as one PUT the server checks`() = runTest {
+        val repo = repo(basePath = "/remote.php/dav/files/alice/", chunkThreshold = 10)
+        val source = File(tmp, "mid.bin").apply { writeBytes(ByteArray(100) { it.toByte() }) }
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n1\""))
+
+        val result = repo.upload(1, "mid.bin", source, expectedEtag = "\"e1\"")
+
+        assertThat(result.etag).isEqualTo("\"n1\"")
+        val put = server.takeRequest()
+        assertThat(put.method).isEqualTo("PUT")
+        assertThat(put.path).isEqualTo("/remote.php/dav/files/alice/mid.bin")
+        assertThat(put.getHeader("If-Match")).isEqualTo("\"e1\"")
+        assertThat(server.requestCount).isEqualTo(1)
+    }
+
+    @Test
+    fun `RV12-C1 a larger update still goes in chunks and replaces the checked file`() = runTest {
+        val repo = repo(basePath = "/remote.php/dav/files/alice/", chunkThreshold = 10)
+        val source = File(tmp, "huge.bin").apply { writeBytes(ByteArray(101) { it.toByte() }) }
+        val current = multistatus(file("/remote.php/dav/files/alice/huge.bin", "\"e1\"", size = 101))
+        server.enqueue(current) // precondition
+        server.enqueue(MockResponse().setResponseCode(201)) // MKCOL
+        repeat(11) { server.enqueue(MockResponse().setResponseCode(201)) }
+        server.enqueue(multistatus(file("/remote.php/dav/files/alice/huge.bin", "\"e1\"", size = 101)))
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"n1\""))
+
+        repo.upload(1, "huge.bin", source, expectedEtag = "\"e1\"")
+
+        val requests = List(15) { server.takeRequest() }
+        assertThat(requests.count { it.method == "PUT" }).isEqualTo(11)
+        assertThat(requests.last().method).isEqualTo("MOVE")
+        assertThat(requests.last().getHeader("Overwrite")).isEqualTo("T")
+    }
+
+    @Test
     fun `rename moves local copies and pins with the folder`() = runTest {
         val repo = repo()
         dao.upsertEntries(listOf(FileEntryEntity(accountId = 1, path = "docs", parentPath = "", name = "docs", isDir = true)))

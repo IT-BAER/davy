@@ -63,7 +63,8 @@ class ChunkedUploader(private val client: WebDavFileClient) {
 
     /**
      * If-Match on the final MOVE would apply to the source ".file", not the destination, so the
-     * destination ETag is compared by PROPFIND instead. Limit: a change between check and MOVE is lost.
+     * destination ETag is compared by PROPFIND instead. Limit: a change between check and MOVE is lost,
+     * so FileRepository sends updates as one PUT unless they are ten times the chunk threshold.
      */
     private fun checkPrecondition(destination: HttpUrl, auth: DavAuth, ifMatch: String?, createOnly: Boolean) {
         if (ifMatch == null && !createOnly) return
